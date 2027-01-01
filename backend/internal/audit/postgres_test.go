@@ -317,6 +317,78 @@ func TestPostgresStoreListCursorWithFilter(t *testing.T) {
 	}
 }
 
+func TestPostgresStoreListFiltersByPeriod(t *testing.T) {
+	// Arrange: 1 時間おきに 4 件入れる(e1 が最も古い)。
+	ctx := context.Background()
+	db, store := setupPGTest(t)
+	tenantID := uuid.NewString()
+	createTestTenant(t, db, tenantID, "テスト商事")
+	base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	ids := []string{uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()}
+	for i, id := range ids {
+		insertEntry(t, db, tenantID, Entry{
+			ID: id, Action: ActionUserCreated, EntityType: EntityUser, EntityID: uuid.NewString(),
+			CreatedAt: base.Add(time.Duration(i) * time.Hour),
+		})
+	}
+
+	cases := []struct {
+		name   string
+		filter Filter
+		want   []string
+	}{
+		{"From のみ(From 以上)", Filter{From: base.Add(time.Hour)}, []string{ids[3], ids[2], ids[1]}},
+		{"To のみ(To 未満)", Filter{To: base.Add(2 * time.Hour)}, []string{ids[1], ids[0]}},
+		{"両方(From 以上 To 未満)", Filter{From: base.Add(time.Hour), To: base.Add(3 * time.Hour)}, []string{ids[2], ids[1]}},
+		{"範囲外(未来)", Filter{From: base.Add(10 * time.Hour)}, []string{}},
+		{"範囲外(過去)", Filter{To: base}, []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Act
+			items, _, err := store.List(ctx, tenantID, tc.filter)
+
+			// Assert
+			if err != nil {
+				t.Fatalf("監査ログを取得できない: %v", err)
+			}
+			if len(items) != len(tc.want) {
+				t.Fatalf("件数が違う: got %d want %d (%+v)", len(items), len(tc.want), items)
+			}
+			for i, want := range tc.want {
+				if items[i].ID != want {
+					t.Fatalf("%d 件目は %s のはず: got %s", i, want, items[i].ID)
+				}
+			}
+		})
+	}
+
+	// Act: 期間とカーソルを組み合わせてページを送る。
+	first, cursor, err := store.List(ctx, tenantID, Filter{From: base.Add(time.Hour), Limit: 2})
+	// Assert
+	if err != nil {
+		t.Fatalf("1 ページ目を取得できない: %v", err)
+	}
+	if len(first) != 2 || first[0].ID != ids[3] || first[1].ID != ids[2] || cursor != ids[2] {
+		t.Fatalf("1 ページ目が違う: %+v cursor=%q", first, cursor)
+	}
+	// Act
+	second, cursor, err := store.List(ctx, tenantID, Filter{From: base.Add(time.Hour), Limit: 2, Cursor: cursor})
+	// Assert
+	if err != nil {
+		t.Fatalf("2 ページ目を取得できない: %v", err)
+	}
+	if len(second) != 1 || second[0].ID != ids[1] || cursor != "" {
+		t.Fatalf("2 ページ目が違う: %+v cursor=%q", second, cursor)
+	}
+
+	// Act & Assert: 期間の外にあるカーソルは ErrInvalidCursor。
+	_, _, err = store.List(ctx, tenantID, Filter{From: base.Add(time.Hour), Cursor: ids[0]})
+	if !errors.Is(err, platform.ErrInvalidCursor) {
+		t.Fatalf("期間の外のカーソルは ErrInvalidCursor のはず: got %v", err)
+	}
+}
+
 func TestPostgresStoreListLimitDefaults(t *testing.T) {
 	// Arrange: 25 件入れる。
 	ctx := context.Background()

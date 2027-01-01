@@ -58,6 +58,12 @@ func (s *PostgresStore) List(ctx context.Context, tenantID string, f Filter) ([]
 		if f.EntityID != "" {
 			cond += " AND entity_id = " + addArg(f.EntityID)
 		}
+		if !f.From.IsZero() {
+			cond += " AND created_at >= " + addArg(f.From)
+		}
+		if !f.To.IsZero() {
+			cond += " AND created_at < " + addArg(f.To)
+		}
 
 		pageCond := cond
 		if f.Cursor != "" {
@@ -65,15 +71,22 @@ func (s *PostgresStore) List(ctx context.Context, tenantID string, f Filter) ([]
 			cursorArgs := []any{f.Cursor}
 			cursorCond := " AND id = $2"
 			n := 2
-			if f.EntityType != "" {
-				cursorArgs = append(cursorArgs, f.EntityType)
+			addCursorArg := func(v any) string {
 				n++
-				cursorCond += fmt.Sprintf(" AND entity_type = $%d", n)
+				cursorArgs = append(cursorArgs, v)
+				return fmt.Sprintf("$%d", n)
+			}
+			if f.EntityType != "" {
+				cursorCond += " AND entity_type = " + addCursorArg(f.EntityType)
 			}
 			if f.EntityID != "" {
-				cursorArgs = append(cursorArgs, f.EntityID)
-				n++
-				cursorCond += fmt.Sprintf(" AND entity_id = $%d", n)
+				cursorCond += " AND entity_id = " + addCursorArg(f.EntityID)
+			}
+			if !f.From.IsZero() {
+				cursorCond += " AND created_at >= " + addCursorArg(f.From)
+			}
+			if !f.To.IsZero() {
+				cursorCond += " AND created_at < " + addCursorArg(f.To)
 			}
 			var cursorCreatedAt time.Time
 			err := tx.QueryRow(ctx,

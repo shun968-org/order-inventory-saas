@@ -108,6 +108,73 @@ func TestMemoryStoreListFiltersByEntity(t *testing.T) {
 	}
 }
 
+func TestMemoryStoreListFiltersByPeriod(t *testing.T) {
+	// Arrange: 1 時間おきに 4 件入れる(e1 が最も古い)。
+	ctx := context.Background()
+	store := NewMemoryStore()
+	base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	ids := []string{"e1", "e2", "e3", "e4"}
+	for i, id := range ids {
+		store.Record(entry(id, "tenant-a", EntityUser, "u1", base.Add(time.Duration(i)*time.Hour)))
+	}
+
+	cases := []struct {
+		name   string
+		filter Filter
+		want   []string
+	}{
+		{"From のみ(From 以上)", Filter{From: base.Add(time.Hour)}, []string{"e4", "e3", "e2"}},
+		{"To のみ(To 未満)", Filter{To: base.Add(2 * time.Hour)}, []string{"e2", "e1"}},
+		{"両方(From 以上 To 未満)", Filter{From: base.Add(time.Hour), To: base.Add(3 * time.Hour)}, []string{"e3", "e2"}},
+		{"範囲外(未来)", Filter{From: base.Add(10 * time.Hour)}, []string{}},
+		{"範囲外(過去)", Filter{To: base}, []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Act
+			items, _, err := store.List(ctx, "tenant-a", tc.filter)
+
+			// Assert
+			if err != nil {
+				t.Fatalf("一覧を取得できない: %v", err)
+			}
+			if len(items) != len(tc.want) {
+				t.Fatalf("件数が違う: got %d want %d (%+v)", len(items), len(tc.want), items)
+			}
+			for i, want := range tc.want {
+				if items[i].ID != want {
+					t.Fatalf("%d 件目は %s のはず: got %s", i, want, items[i].ID)
+				}
+			}
+		})
+	}
+
+	// Act: 期間とカーソルを組み合わせてページを送る。
+	first, cursor, err := store.List(ctx, "tenant-a", Filter{From: base.Add(time.Hour), Limit: 2})
+	// Assert
+	if err != nil {
+		t.Fatalf("1 ページ目を取得できない: %v", err)
+	}
+	if len(first) != 2 || first[0].ID != "e4" || first[1].ID != "e3" || cursor != "e3" {
+		t.Fatalf("1 ページ目が違う: %+v cursor=%q", first, cursor)
+	}
+	// Act
+	second, cursor, err := store.List(ctx, "tenant-a", Filter{From: base.Add(time.Hour), Limit: 2, Cursor: cursor})
+	// Assert
+	if err != nil {
+		t.Fatalf("2 ページ目を取得できない: %v", err)
+	}
+	if len(second) != 1 || second[0].ID != "e2" || cursor != "" {
+		t.Fatalf("2 ページ目が違う: %+v cursor=%q", second, cursor)
+	}
+
+	// Act & Assert: 期間の外にあるカーソルは ErrInvalidCursor。
+	_, _, err = store.List(ctx, "tenant-a", Filter{From: base.Add(time.Hour), Cursor: "e1"})
+	if !errors.Is(err, platform.ErrInvalidCursor) {
+		t.Fatalf("期間の外のカーソルは ErrInvalidCursor のはず: got %v", err)
+	}
+}
+
 func TestMemoryStoreListPagination(t *testing.T) {
 	// Arrange: 5 件を新しい順に e5, e4, e3, e2, e1 と並ぶように入れる。
 	ctx := context.Background()
