@@ -9,4 +9,5 @@
 | [screens.md](screens.md) | 画面一覧、画面ごとの要素、ロールごとの見え方 |
 | [roadmap.md](roadmap.md) | 段階分けと各段階の完了条件 |
 | [local-development.md](local-development.md) | ローカル開発環境の起動手順、動作確認、メール通知(Mailpit と `notify`)、テストの回し方 |
+| [handoff.md](handoff.md) | 引き継ぎ(現在の状態、アーキテクチャの要点、既知の残課題、次にやること) |
 | [adr/](adr/) | 設計判断の記録 |

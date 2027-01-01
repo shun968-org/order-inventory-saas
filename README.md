@@ -14,6 +14,7 @@ BtoB の受発注と在庫管理を扱う、マルチテナントの業務 SaaS�
 5. [docs/screens.md](docs/screens.md) — 画面一覧と画面ごとの要素
 6. [docs/roadmap.md](docs/roadmap.md) — 段階分け
 7. [docs/adr/](docs/adr/) — 設計判断の記録(ADR)
+8. [docs/handoff.md](docs/handoff.md) — 引き継ぎ(現在の状態、残課題、次にやること)
 
 ドキュメントの一覧は [docs/README.md](docs/README.md) にある。
 
