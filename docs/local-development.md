@@ -13,9 +13,9 @@
 
 | パス | 内容 |
 | --- | --- |
-| `compose.yaml` | ローカル開発用の docker compose(Postgres、API、Web) |
-| `.env.example` | ローカル開発用の環境変数の例(`AUTH_DEV_EMAIL`、`INITIAL_ADMIN_EMAIL`、`INITIAL_TENANT_NAME`) |
-| `backend/` | Go の API。起動は `cmd/api`、業務は `internal/` のパッケージ、マイグレーション(`internal/platform/migrations/*.sql`)を含む |
+| `compose.yaml` | ローカル開発用の docker compose(Postgres、API、Web、Mailpit、通知コマンド `notify`) |
+| `.env.example` | ローカル開発用の環境変数の例(`AUTH_DEV_EMAIL`、`INITIAL_ADMIN_EMAIL`、`INITIAL_TENANT_NAME`、`MAIL_FROM`) |
+| `backend/` | Go の API。起動は `cmd/api`、メール通知のコマンドは `cmd/notify`、業務は `internal/` のパッケージ、マイグレーション(`internal/platform/migrations/*.sql`)を含む |
 | `frontend/` | React + Vite の SPA。本番は nginx のコンテナで配る |
 
 ## 起動手順
@@ -34,7 +34,8 @@ docker compose up --build
 - `users` が空でないと初期管理者は作られない。作り直すときは `docker compose down -v` で DB のボリュームを消してから起動する。
 - Go のコードやマイグレーションを変えたあとは、`--build` を付けて作り直す。
 - 時刻はすべて UTC で扱う(`compose.yaml` でも `TZ=UTC` を設定している)。
-- ほかの開発環境がポート 5432・8080・3000 を使っているときは、`.env` で `DB_PORT`・`API_PORT`・`WEB_PORT` を変える(ホスト側のポートだけが変わり、コンテナ同士の通信は変わらない)。
+- ほかの開発環境がポート 5432・8080・3000・8025・1025 を使っているときは、`.env` で `DB_PORT`・`API_PORT`・`WEB_PORT`・`MAILPIT_UI_PORT`・`MAILPIT_SMTP_PORT` を変える(ホスト側のポートだけが変わり、コンテナ同士の通信は変わらない)。
+- メール通知の確認は「メール通知」の節を見る。
 
 ## curl での動作確認
 
@@ -57,6 +58,25 @@ Web の nginx を通した確認もできる。
 curl -sS http://localhost:3000/api/v1/me
 curl -i http://localhost:3000/healthz
 ```
+
+## メール通知
+
+段階 2 のメール通知は、出荷遅延と与信超過を、そのテナントの有効な管理者にメールで知らせる。
+送信は API ではなく、通知コマンド(`cmd/notify`)を 1 回実行して行う。
+
+ローカルでは、API も通知コマンドも SMTP で Mailpit(compose の `mailpit` サービス)に送る。
+届いたメールはブラウザで http://localhost:8025 を開くと見られる。
+Mailpit はローカル専用のメールサーバーで、外には送らない。本番は Amazon SES を使う。
+
+通知コマンドはプロファイル `tools` を付けているので、通常の `docker compose up` では起動しない。
+先に `docker compose up` しておいてから、次で 1 回実行する。
+
+```sh
+docker compose run --rm notify
+```
+
+- 送信元は `MAIL_FROM`(既定は `noreply@example.link`)、SMTP の接続先は `SMTP_ADDR`(`mailpit:1025`)。
+- 対象のデータ(出荷予定日を過ぎた未出荷の受注、与信限度額を超えた取引先)がなければ、メールは送られない。
 
 ## DB への接続
 
@@ -138,6 +158,7 @@ npm run dev
 | DB 接続 | Secrets Manager からパスワードを取得して RDS に接続する | `DATABASE_DSN` で Postgres に直接接続する |
 | 配信 | ALB がパスで `/` を Web、`/api` を API に振り分ける | nginx が `/api/` を `http://api:8080` にプロキシする |
 | 初期 admin | 本番の構成で指定する | `INITIAL_ADMIN_EMAIL`(`.env`)。テナントとユーザーが空のときだけ作る |
+| メール送信 | Amazon SES に送る | SMTP で Mailpit(`mailpit:1025`)に送り、http://localhost:8025 で見る |
 
 ## 注意
 

@@ -34,10 +34,14 @@
   | `internal/inventory` | `internal/audit`、`internal/platform` |
   | `internal/order` | `internal/audit`、`internal/platform` |
   | `internal/shipping` | `internal/audit`、`internal/platform` |
+  | `internal/billing` | `internal/audit`、`internal/platform` |
+  | `internal/dashboard` | `internal/platform` |
+  | `internal/notify` | `internal/platform` |
   | `internal/auth` | `internal/user` |
   | `internal/bootstrap` | `internal/audit`、`internal/tenant`、`internal/user` |
-  | `internal/httpapi` | `internal/audit`、`internal/auth`、`internal/customer`、`internal/inventory`、`internal/order`、`internal/platform`、`internal/product`、`internal/shipping`、`internal/user` |
-  | `cmd/api` | `internal/audit`、`internal/auth`、`internal/bootstrap`、`internal/customer`、`internal/httpapi`、`internal/inventory`、`internal/order`、`internal/platform`、`internal/product`、`internal/shipping`、`internal/tenant`、`internal/user` |
+  | `internal/httpapi` | `internal/audit`、`internal/auth`、`internal/billing`、`internal/customer`、`internal/dashboard`、`internal/inventory`、`internal/order`、`internal/platform`、`internal/product`、`internal/shipping`、`internal/user` |
+  | `cmd/api` | `internal/audit`、`internal/auth`、`internal/billing`、`internal/bootstrap`、`internal/customer`、`internal/dashboard`、`internal/httpapi`、`internal/inventory`、`internal/order`、`internal/platform`、`internal/product`、`internal/shipping`、`internal/tenant`、`internal/user` |
+  | `cmd/notify` | `internal/notify`、`internal/platform` |
 
 - 業務をまたぐ処理(受注の確認で在庫を引当てるなど)は、`httpapi` または専用の業務パッケージに置く。
 - 受注の確認(引当)や出荷確定(在庫の減少)のように複数のテーブルを 1 つのトランザクションで更新する操作は、その操作を持つ業務パッケージの保存先(`Store` の Postgres 実装)が `platform.DB.WithTenant` の中でまとめて行う。業務パッケージ同士は import しない。

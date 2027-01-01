@@ -24,14 +24,14 @@ BtoB の受発注と在庫管理を扱う、マルチテナントの業務 SaaS�
 | `docs/` | 設計書と ADR |
 | `backend/` | Go の API(業務ごとのパッケージ構成) |
 | `frontend/` | React の SPA(feature ごとの構成) |
-| `compose.yaml` | ローカル開発用の docker compose(Postgres、API、Web) |
+| `compose.yaml` | ローカル開発用の docker compose(Postgres、API、Web、Mailpit、通知コマンド `notify`) |
 | `infra/` | 本番の構成(Terraform)。既存の構成を流用する |
 
-段階 0(基盤)と段階 1(MVP: マスタ、在庫、受注、出荷)は実装済み。次は [docs/roadmap.md](docs/roadmap.md) の段階 2(発注 CSV、与信、請求、締め)。
+段階 0(基盤)、段階 1(MVP: マスタ、在庫、受注、出荷)、段階 2(発注 CSV、与信、請求、締め、通知)は実装済み。次は [docs/roadmap.md](docs/roadmap.md) の段階 3(取引先ポータル、入金消込、AI 検索)。
 
 ## ローカルで動かす
 
-Docker と Docker Compose があれば、Postgres、API、Web をまとめて起動できる。
+Docker と Docker Compose があれば、Postgres、API、Web、メール確認用の Mailpit をまとめて起動できる。
 
 ```sh
 cp .env.example .env
@@ -39,4 +39,5 @@ docker compose up --build
 ```
 
 ブラウザで http://localhost:3000 を開く。ローカルでは `AUTH_DEV_EMAIL`(既定は `admin@example.com`)のユーザーとして扱われ、`INITIAL_ADMIN_EMAIL` の初期管理者が作られる。
+メール通知は `docker compose run --rm notify` で 1 回実行し、届いたメールは Mailpit(http://localhost:8025)で見る。
 環境変数の意味、curl での動作確認、テストの回し方は [docs/local-development.md](docs/local-development.md) にある。

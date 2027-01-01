@@ -105,9 +105,35 @@ POST /api/v1/sales-orders
 
 発注 CSV の取り込み:
 
-- `Content-Type: multipart/form-data` でファイルを送る。列は `customer_code, ordered_on, requested_ship_on, product_code, quantity`。
-- 検証は全行に対して行い、1 行でも誤りがあれば何も登録せず、行番号と理由を返す(200 で `{ "imported": 0, "errors": [...] }`)。
-- 誤りがなければ受注を `draft` で作る。確認は画面から行う。
+- `Content-Type: multipart/form-data` でフィールド名 `file` のファイルを送る。文字コードは UTF-8、1 行目はヘッダー `customer_code,ordered_on,requested_ship_on,product_code,quantity`。
+- `requested_ship_on` は空でよい。それ以外は必須。
+- 同じ `customer_code`・`ordered_on`・`requested_ship_on` の行を 1 つの受注にまとめる(連続していなくてもよい)。
+- 検証は全行に対して行い、1 行でも誤りがあれば何も登録せず、行番号と理由を返す(200 で `{ "imported": 0, "errors": [...] }`)。行番号はヘッダーを 1 行目として数える。
+- 誤りがなければ受注を `draft` で作る。確認は画面から行う。応答は `{ "imported": 受注の件数, "errors": [] }`。
+
+```json
+{
+  "imported": 0,
+  "errors": [
+    { "row": 3, "field": "product_code", "reason": "not_found" },
+    { "row": 4, "field": "quantity", "reason": "invalid" }
+  ]
+}
+```
+
+与信限度額を超える受注の確認(`credit_limit_exceeded`)の details:
+
+```json
+{
+  "error": {
+    "code": "credit_limit_exceeded",
+    "message": "与信限度額を超えるため確認できません",
+    "details": [
+      { "field": "total", "reason": "credit_limit", "limit": 1000000, "current": 900000, "requested": 250000 }
+    ]
+  }
+}
+```
 
 ### 出荷
 
@@ -123,19 +149,75 @@ POST /api/v1/sales-orders
 
 | メソッド | パス | ロール | 内容 |
 | --- | --- | --- | --- |
-| GET | `/closings` | admin | 締めの一覧 |
-| POST | `/closings` | admin | 期間を指定して締めを実行する(同期処理。件数が多いときは 202 を返し、状態を `GET` で確認する) |
+| GET | `/closings` | admin | 締めの一覧(新しい順) |
+| POST | `/closings` | admin | 期間を指定して締めを実行する(同期処理) |
 | GET | `/invoices` | admin・sales | 請求の一覧(`customer_id`、`period`、`status`) |
 | GET | `/invoices/{id}` | admin・sales | 請求の詳細(明細、対象の受注) |
 | GET | `/invoices/{id}/pdf` | admin・sales | 請求書 PDF(`application/pdf`) |
 | GET | `/invoices/export.csv` | admin・sales | 会計連携用の CSV |
+
+締め:
+
+```json
+POST /api/v1/closings
+{ "period_start": "2027-01-01", "period_end": "2027-01-31" }
+```
+
+- 締め済み(`closed`)の期間と 1 日でも重なる期間は実行できない(409 `invalid_transition`)。
+- 対象期間に `shipped_on` がある `shipped` の出荷を取引先ごとに集計し、取引先ごとに請求(`issued`)を作る。出荷が無い取引先には請求を作らない。
+- 請求番号は `INV-YYYYMM-0001`(YYYYMM は `period_end` の年月)。
+- 応答は締め 1 件。
+
+```json
+{
+  "id": "…", "period_start": "2027-01-01", "period_end": "2027-01-31",
+  "status": "closed", "executed_by": "…", "executed_at": "…",
+  "invoices": [{ "id": "…", "invoice_no": "INV-202701-0001", "customer_id": "…", "customer_code": "C-001", "customer_name": "テスト商事", "total": 1125 }],
+  "created_at": "…"
+}
+```
+
+請求:
+
+```json
+{
+  "id": "…", "invoice_no": "INV-202701-0001",
+  "customer_id": "…", "customer_code": "C-001", "customer_name": "テスト商事",
+  "closing_id": "…", "period_start": "2027-01-01", "period_end": "2027-01-31",
+  "subtotal": 1030, "tax": 95, "total": 1125, "status": "issued",
+  "lines": [{ "id": "…", "sales_order_id": "…", "order_no": "SO-202701-0001", "product_id": "…", "product_code": "P-001", "product_name": "ボルト", "quantity": 7, "unit_price": 90, "tax_rate": 10, "amount": 630 }],
+  "pdf_generated_at": null, "created_at": "…", "updated_at": "…"
+}
+```
+
+- 一覧の要素は `lines` を含めない。`period` は `YYYY-MM`(例: `2027-01`。`period_start` から `period_end` までがその月の 1 日〜末日の請求に当たるものを絞る)。一覧は `created_at DESC, id DESC`。
+- PDF の応答は `Content-Type: application/pdf`、`Content-Disposition: attachment; filename="INV-202701-0001.pdf"`。生成時に `pdf_generated_at` を記録し、監査ログ `invoice.pdf_generated` を残す。
+- `export.csv` は `Content-Type: text/csv; charset=utf-8`。1 行目はヘッダー `invoice_no,customer_code,customer_name,period_start,period_end,tax_rate,taxable_amount,tax_amount,total`。請求ごと・税率ごとに 1 行(`taxable_amount` はその税率の税抜合計、`tax_amount` はその税率の消費税、`total` はその税率の税込合計)。並びは `invoice_no` 順。絞り込みは `/invoices` と同じクエリ(`customer_id`、`period`、`status`)を使える。
 
 ### その他
 
 | メソッド | パス | ロール | 内容 |
 | --- | --- | --- | --- |
 | GET | `/dashboard/summary` | 全員 | 本日の出荷、未引当の受注、与信超過の取引先、在庫不足の商品 |
-| GET | `/audit-logs` | admin | 監査ログの一覧(`entity_type`、`entity_id`、期間) |
+| GET | `/audit-logs` | admin | 監査ログの一覧(`entity_type`、`entity_id`、`from`、`to`) |
+
+ダッシュボードの集計(`GET /api/v1/dashboard/summary`):
+
+```json
+{
+  "today_shipments": 2,
+  "unallocated_orders": 1,
+  "credit_exceeded_customers": 0,
+  "low_stock_products": 3
+}
+```
+
+- `today_shipments`: `shipped_on` が今日(UTC)の出荷の件数(状態は問わない)。
+- `unallocated_orders`: `confirmed` で、明細に `quantity > allocated_quantity` の行がある受注の件数。
+- `credit_exceeded_customers`: 未回収残高(`issued` の請求の `total` の合計)が与信限度額を超える取引先の件数。
+- `low_stock_products`: 利用可能在庫(`on_hand - allocated`)が 0 以下の在庫行を持つ商品の件数(重複を除く)。
+
+監査ログの `from` / `to` は `YYYY-MM-DD`。`from` の 0 時(UTC)以上、`to` の翌日 0 時(UTC)未満で絞る。
 
 ## エラーコード
 
