@@ -1,0 +1,16 @@
+# ローカル開発用の環境変数(.env)
+.env
+
+# Node.js の依存とビルド成果物
+node_modules/
+dist/
+coverage/
+
+# Go のビルド成果物とテストの出力
+/backend/api
+/backend/bin/
+*.test
+*.out
+
+# エディタ・OS の一時ファイル
+.DS_Store

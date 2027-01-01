@@ -1,0 +1,17 @@
+# コミット前の検査。違反があればコミットを止める(exit 1)。
+# 導入は、リポジトリのルートで `lefthook install` を 1 回実行する(.git/hooks/pre-commit が作られる)。
+# 同じ検査は CI(.github/workflows/checks.yml)でも走らせる。
+pre-commit:
+  parallel: true
+  jobs:
+    - name: adr-format
+      glob: "docs/adr/*.md"
+      run: scripts/check-adr-format.sh {staged_files}
+
+    - name: go-layering
+      glob: "backend/**/*.go"
+      run: scripts/check-go-layering.sh
+
+    - name: web-layering
+      glob: "frontend/src/**/*.{ts,tsx}"
+      run: scripts/check-web-layering.sh

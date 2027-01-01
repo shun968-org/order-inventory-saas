@@ -1,0 +1,65 @@
+# ローカル開発専用の構成。本番(infra/)とは認証、DB 接続、監視の仕組みが違う。
+# 手順と本番との違いは docs/local-development.md にある。
+#
+# 環境変数は .env があればそちらで上書きできる(既定値はローカル専用の値)。
+#   AUTH_DEV_EMAIL=admin@example.com
+#   INITIAL_ADMIN_EMAIL=admin@example.com
+#   INITIAL_TENANT_NAME=デモテナント
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: order_inventory
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      # 時刻は UTC で扱う(本番の RDS も UTC に設定する)。
+      TZ: UTC
+    ports:
+      # ホスト側のポート。ほかの開発環境とぶつかるときは DB_PORT で変える。
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      # Postgres 18 のイメージは PGDATA を /var/lib/postgresql の下に置く。
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d order_inventory"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./backend
+    ports:
+      # ホスト側のポート。ほかの開発環境とぶつかるときは API_PORT で変える。
+      - "${API_PORT:-8080}:8080"
+    environment:
+      # ローカル専用: Secrets Manager を使わず、この DSN で Postgres に直接接続する。
+      DATABASE_DSN: postgres://postgres:postgres@db:5432/order_inventory?sslmode=disable
+      # ローカル専用: ALB の x-amzn-oidc-data ヘッダがないとき(API を直接叩くとき)、
+      # この email で認証されたものとして扱う。本番の構成には設定しない。
+      AUTH_DEV_EMAIL: ${AUTH_DEV_EMAIL:-admin@example.com}
+      # 初期 admin の email。テナントとユーザーが空のときだけ投入する。
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-admin@example.com}
+      # 初期テナントの名前。
+      INITIAL_TENANT_NAME: ${INITIAL_TENANT_NAME:-デモテナント}
+      # API が待ち受けるポート。
+      PORT: ${PORT:-8080}
+      # 時刻は UTC で扱う。
+      TZ: UTC
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    ports:
+      # ホスト側のポート。ほかの開発環境とぶつかるときは WEB_PORT で変える。
+      - "${WEB_PORT:-3000}:8080"
+    environment:
+      # 時刻は UTC で扱う。
+      TZ: UTC
+    depends_on:
+      - api
+
+volumes:
+  db-data:
