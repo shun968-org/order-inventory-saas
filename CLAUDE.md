@@ -9,7 +9,21 @@
 
 ## コミット・PR・ブランチ
 
-- コミットメッセージは Conventional Commits の件名のみ。body とトレーラーは付けない。
+git flow でブランチを管理する。
+
+| ブランチ | 役割 | ルール |
+| --- | --- | --- |
+| `main` | 本番 | 直コミット禁止。`staging` からの PR でのみ更新する |
+| `staging` | 結合・検証 | 直コミット禁止。`feat/*`・`fix/*`・`chore/*`・`docs/*` からの PR でのみ更新する |
+| `feat/<topic>` | 機能追加 | `staging` から分岐し、`staging` へ PR を出す |
+| `fix/<topic>` | `staging` 向けの修正 | `staging` から分岐し、`staging` へ PR を出す |
+| `chore/<topic>`・`docs/<topic>` | 基盤・ドキュメントの変更 | `staging` から分岐し、`staging` へ PR を出す |
+| `hotfix/<topic>` | 本番の緊急修正 | `main` から分岐し、`main` へ PR を出す。マージ後に `staging` へも取り込む |
+
+- `main` と `staging` は GitHub のブランチ保護で直 push を禁止している(管理者も対象)。
+- 機能の PR は `staging` へ出し、squash merge する。リリースは `staging` から `main` へ PR を出し、merge commit で取り込む。
+- マージ後に head ブランチは削除する。
+- コミットメッセージは Conventional Commits の件名のみ(`feat:`、`fix:`、`docs:`、`chore:` など)。本文・`Refs`・`Co-Authored-By` などのトレーラーは付けない。
 - PR の本文に `🤖 Generated with Claude Code` などのツール由来の文言を入れない。過去のものからも消す。
 
 ## ドキュメント・ADR
