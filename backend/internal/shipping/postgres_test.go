@@ -278,6 +278,19 @@ func queryLineQuantities(t *testing.T, db *platform.DB, tenantID, lineID string)
 	return allocated, shipped
 }
 
+// createClosing は締めを 1 件登録する。status は closed または open。
+func createClosing(t *testing.T, db *platform.DB, tenantID, actorID, start, end, status string) {
+	t.Helper()
+	now := time.Now().UTC()
+	if _, err := db.Pool().Exec(context.Background(),
+		`INSERT INTO closings (id, tenant_id, period_start, period_end, status, executed_by, executed_at, created_at)
+		 VALUES ($1, $2, $3::text::date, $4::text::date, $5, $6, $7, $7)`,
+		uuid.NewString(), tenantID, start, end, status, actorID, now,
+	); err != nil {
+		t.Fatalf("締めを作成できない: %v", err)
+	}
+}
+
 // queryAudit は指定の操作・対象の監査ログを新しい順に返す。
 func queryAudit(t *testing.T, db *platform.DB, tenantID, action, entityID string) []audit.Entry {
 	t.Helper()
@@ -1015,6 +1028,89 @@ func TestPostgresListFiltersByShippedOn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPostgresRejectsShipmentInClosedPeriod(t *testing.T) {
+	// Arrange: 2027-01-01〜2027-01-31 を締め済みにする。
+	ctx := context.Background()
+	db, _, svc := setupPGTest(t)
+	b := seedBasic(t, db)
+	createClosing(t, db, b.tenantID, b.actorID, "2027-01-01", "2027-01-31", "closed")
+	lines := []LineInput{{SalesOrderLineID: b.orderLineID, WarehouseID: b.warehouseID, Quantity: 1}}
+
+	// Act & Assert: 締め済みの期間の初日・末日・中日は作成できない。
+	for _, d := range []string{"2027-01-01", "2027-01-15", "2027-01-31"} {
+		shippedOn := d
+		_, err := svc.Create(ctx, b.actor, CreateInput{SalesOrderID: b.orderID, ShippedOn: &shippedOn, Lines: lines})
+		if !errors.Is(err, platform.ErrInvalidTransition) {
+			t.Fatalf("%s の出荷作成は platform.ErrInvalidTransition のはず: got %v", d, err)
+		}
+	}
+	var n int
+	if err := db.Pool().QueryRow(ctx, `SELECT count(*) FROM shipments WHERE tenant_id = $1`, b.tenantID).Scan(&n); err != nil {
+		t.Fatalf("出荷を数えられない: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("締め済みの期間には出荷を登録しないはず: got %d", n)
+	}
+
+	// Act: 締め済みの期間の翌日なら作成できる。
+	nextMonth := "2027-02-01"
+	draft, err := svc.Create(ctx, b.actor, CreateInput{SalesOrderID: b.orderID, ShippedOn: &nextMonth, Lines: lines})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("締め済みの期間の外なら作成できるはず: %v", err)
+	}
+
+	// Act: open の締めしかない期間は作成できる。
+	createClosing(t, db, b.tenantID, b.actorID, "2027-03-01", "2027-03-31", "open")
+	march := "2027-03-05"
+	if _, err := svc.Create(ctx, b.actor, CreateInput{SalesOrderID: b.orderID, ShippedOn: &march, Lines: lines}); err != nil {
+		t.Fatalf("open の締めの期間は作成できるはず: %v", err)
+	}
+
+	// Arrange: 下書きの出荷日が締め済みの期間に入るようにする(2027-01-15)。
+	if _, err := db.Pool().Exec(ctx,
+		`UPDATE shipments SET shipped_on = '2027-01-15'::date WHERE tenant_id = $1 AND id = $2`, b.tenantID, draft.ID,
+	); err != nil {
+		t.Fatalf("出荷日を変えられない: %v", err)
+	}
+
+	// Act & Assert: 更新も確定も、現在の出荷日が締め済みなら拒否する。
+	_, err = svc.Update(ctx, b.actor, draft.ID, UpdateInput{Lines: lines})
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済みの期間の出荷の更新は platform.ErrInvalidTransition のはず: got %v", err)
+	}
+	_, err = svc.Ship(ctx, b.actor, draft.ID)
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済みの期間の出荷の確定は platform.ErrInvalidTransition のはず: got %v", err)
+	}
+	got, err := svc.Get(ctx, b.actor, draft.ID)
+	if err != nil {
+		t.Fatalf("出荷を取得できない: %v", err)
+	}
+	if got.Status != StatusDraft {
+		t.Fatalf("確定は拒否され下書きのままのはず: got %q", got.Status)
+	}
+	onHand, allocated := queryStock(t, db, b.tenantID, b.warehouseID, b.productID)
+	if onHand != 20 || allocated != 10 {
+		t.Fatalf("在庫は変わらないはず: got %d/%d", onHand, allocated)
+	}
+
+	// Arrange: 別テナントの締め済み期間は、テナント A の出荷を止めない。
+	tenantB := createTenant(t, db, "別テナント")
+	actorBID := createUser(t, db, tenantB, platform.RoleAdmin)
+	createClosing(t, db, tenantB, actorBID, "2027-04-01", "2027-04-30", "closed")
+	april := "2027-04-10"
+
+	// Act
+	_, err = svc.Create(ctx, b.actor, CreateInput{SalesOrderID: b.orderID, ShippedOn: &april, Lines: lines})
+
+	// Assert
+	if err != nil {
+		t.Fatalf("別テナントの締めは影響しないはず: %v", err)
 	}
 }
 

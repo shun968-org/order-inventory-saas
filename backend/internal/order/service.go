@@ -1,8 +1,13 @@
 package order
 
 import (
+	"bufio"
 	"context"
+	"encoding/csv"
+	"errors"
 	"fmt"
+	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,8 +190,6 @@ func (s *Service) build(ctx context.Context, actor platform.Actor, in CreateInpu
 	}
 
 	lines := make([]Line, 0, len(in.Lines))
-	var subtotal int64
-	taxByRate := make(map[int]int64, 2)
 	var customerCode, customerName string
 
 	for i, ln := range in.Lines {
@@ -230,15 +233,10 @@ func (s *Service) build(ctx context.Context, actor platform.Actor, in CreateInpu
 			ShippedQuantity:     0,
 			BackorderedQuantity: ln.Quantity,
 		})
-		subtotal += amount
-		taxByRate[info.TaxRate] += amount
 	}
 
 	// R2 金額の計算: 税率ごとに合計してから税を計算し、1 円未満は切り捨てる。
-	var tax int64
-	for rate, base := range taxByRate {
-		tax += base * int64(rate) / 100
-	}
+	subtotal, tax := sumOrderTotals(lines)
 
 	return SalesOrder{
 		CustomerID:      customerID,
@@ -251,6 +249,263 @@ func (s *Service) build(ctx context.Context, actor platform.Actor, in CreateInpu
 		Total:           subtotal + tax,
 		Lines:           lines,
 	}, nil
+}
+
+// sumOrderTotals は明細から小計と税を計算する(R2)。
+// 税は税率ごとに課税対象額を合計してから計算し、1 円未満は切り捨てる。
+func sumOrderTotals(lines []Line) (subtotal, tax int64) {
+	taxByRate := make(map[int]int64, 2)
+	for _, l := range lines {
+		subtotal += l.Amount
+		taxByRate[l.TaxRate] += l.Amount
+	}
+	for rate, base := range taxByRate {
+		tax += base * int64(rate) / 100
+	}
+	return subtotal, tax
+}
+
+// importHeader は発注 CSV の 1 行目のヘッダー。
+var importHeader = []string{"customer_code", "ordered_on", "requested_ship_on", "product_code", "quantity"}
+
+// Import は発注 CSV を取り込み、受注を下書きとして作る(api.md)。admin と sales だけが呼べる。
+// 全行を検証し、1 行でも誤りがあれば何も登録せず ImportError にまとめて返す(Go のエラーにはしない)。
+func (s *Service) Import(ctx context.Context, actor platform.Actor, r io.Reader) (ImportResult, error) {
+	if !canUseOrders(actor) {
+		return ImportResult{}, platform.ErrForbidden
+	}
+
+	// UTF-8 の BOM があれば除く。
+	br := bufio.NewReader(r)
+	if bom, err := br.Peek(3); err == nil && string(bom) == "\ufeff" {
+		_, _ = br.Discard(3)
+	}
+	cr := csv.NewReader(br)
+	// 列数が足りない行は不足項目を required として扱うため、列数の一致は csv.Reader に確かめさせない。
+	cr.FieldsPerRecord = -1
+
+	header, err := cr.Read()
+	if err != nil {
+		return ImportResult{}, &ValidationError{Field: "file", Reason: "invalid"}
+	}
+	if len(header) != len(importHeader) {
+		return ImportResult{}, &ValidationError{Field: "file", Reason: "invalid"}
+	}
+	for i, h := range importHeader {
+		if strings.TrimSpace(header[i]) != h {
+			return ImportResult{}, &ValidationError{Field: "file", Reason: "invalid"}
+		}
+	}
+
+	type importLine struct {
+		product  ProductInfo
+		quantity int64
+	}
+	type importGroup struct {
+		customerID      string
+		customerCode    string
+		customerName    string
+		orderedOn       string
+		requestedShipOn *string
+		lines           []importLine
+		seenProducts    map[string]bool
+	}
+
+	var groups []*importGroup
+	groupIndex := map[string]int{}
+	var importErrs []ImportError
+	// コードの引き直しを減らすため、取り込みの中で結果を覚えておく。
+	customers := map[string]CustomerInfo{}
+	customerErrReason := map[string]string{}
+	products := map[string]ProductInfo{}
+	productErrReason := map[string]string{}
+
+	for rowNum := 2; ; rowNum++ {
+		rec, err := cr.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return ImportResult{}, &ValidationError{Field: "file", Reason: "invalid"}
+		}
+		field := func(i int) string {
+			if i < len(rec) {
+				return strings.TrimSpace(rec[i])
+			}
+			return ""
+		}
+		customerCode := field(0)
+		orderedOnRaw := field(1)
+		shipRaw := field(2)
+		productCode := field(3)
+		quantityRaw := field(4)
+
+		// customer_code
+		var customer CustomerInfo
+		customerOK := false
+		if customerCode == "" {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "customer_code", Reason: "required"})
+		} else if info, ok := customers[customerCode]; ok {
+			customer, customerOK = info, true
+		} else if reason, ok := customerErrReason[customerCode]; ok {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "customer_code", Reason: reason})
+		} else {
+			info, err := s.store.LookupCustomerByCode(ctx, actor.TenantID, customerCode)
+			if err != nil {
+				var ve *ValidationError
+				if !errors.As(err, &ve) {
+					return ImportResult{}, err
+				}
+				customerErrReason[customerCode] = ve.Reason
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "customer_code", Reason: ve.Reason})
+			} else if info.Status != statusActive {
+				customerErrReason[customerCode] = "invalid"
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "customer_code", Reason: "invalid"})
+			} else {
+				customers[customerCode] = info
+				customer, customerOK = info, true
+			}
+		}
+
+		// ordered_on
+		var orderedOn time.Time
+		orderedOnValid := false
+		if orderedOnRaw == "" {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "ordered_on", Reason: "required"})
+		} else if t, ok := parseDate(orderedOnRaw); !ok {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "ordered_on", Reason: "invalid"})
+		} else {
+			orderedOn, orderedOnValid = t, true
+		}
+
+		// requested_ship_on(空でよい)
+		var shipOn *string
+		if shipRaw != "" {
+			shipDate, ok := parseDate(shipRaw)
+			switch {
+			case !ok:
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "requested_ship_on", Reason: "invalid"})
+			case orderedOnValid && shipDate.Before(orderedOn):
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "requested_ship_on", Reason: "out_of_range"})
+			default:
+				v := shipRaw
+				shipOn = &v
+			}
+		}
+
+		// product_code(取引先が無効・不存在なら存在を確かめられないので、空かだけを見る)
+		var product ProductInfo
+		if productCode == "" {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "product_code", Reason: "required"})
+		} else if customerOK {
+			key := customer.ID + "/" + productCode
+			if info, ok := products[key]; ok {
+				product = info
+			} else if reason, ok := productErrReason[key]; ok {
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "product_code", Reason: reason})
+			} else {
+				info, err := s.store.LookupProductByCode(ctx, actor.TenantID, customer.ID, productCode)
+				if err != nil {
+					var ve *ValidationError
+					if !errors.As(err, &ve) {
+						return ImportResult{}, err
+					}
+					productErrReason[key] = ve.Reason
+					importErrs = append(importErrs, ImportError{Row: rowNum, Field: "product_code", Reason: ve.Reason})
+				} else if info.ProductStatus != statusActive {
+					productErrReason[key] = "invalid"
+					importErrs = append(importErrs, ImportError{Row: rowNum, Field: "product_code", Reason: "invalid"})
+				} else {
+					products[key] = info
+					product = info
+				}
+			}
+		}
+
+		// quantity
+		var quantity int64
+		if quantityRaw == "" {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "quantity", Reason: "required"})
+		} else if q, err := strconv.ParseInt(quantityRaw, 10, 64); err != nil || q <= 0 {
+			importErrs = append(importErrs, ImportError{Row: rowNum, Field: "quantity", Reason: "invalid"})
+		} else {
+			quantity = q
+		}
+
+		// 同じ (customer_code, ordered_on, requested_ship_on) の行を 1 つの受注にまとめる。
+		key := customerCode + "\x00" + orderedOnRaw + "\x00" + shipRaw
+		idx, ok := groupIndex[key]
+		if !ok {
+			idx = len(groups)
+			groupIndex[key] = idx
+			groups = append(groups, &importGroup{
+				customerID:      customer.ID,
+				customerCode:    customer.Code,
+				customerName:    customer.Name,
+				orderedOn:       orderedOnRaw,
+				requestedShipOn: shipOn,
+				seenProducts:    map[string]bool{},
+			})
+		}
+		g := groups[idx]
+		if productCode != "" {
+			if g.seenProducts[productCode] {
+				importErrs = append(importErrs, ImportError{Row: rowNum, Field: "product_code", Reason: "duplicate"})
+			} else {
+				g.seenProducts[productCode] = true
+			}
+		}
+		g.lines = append(g.lines, importLine{product: product, quantity: quantity})
+	}
+
+	if len(importErrs) > 0 {
+		return ImportResult{Imported: 0, Errors: importErrs}, nil
+	}
+
+	now := time.Now().UTC()
+	orders := make([]SalesOrder, 0, len(groups))
+	for _, g := range groups {
+		o := SalesOrder{
+			ID:              uuid.NewString(),
+			CustomerID:      g.customerID,
+			CustomerCode:    g.customerCode,
+			CustomerName:    g.customerName,
+			OrderedOn:       g.orderedOn,
+			RequestedShipOn: g.requestedShipOn,
+			Status:          StatusDraft,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		for i, il := range g.lines {
+			// R1 単価の決定: 取引先別単価 > 標準単価(CSV では単価を指定できない)。
+			unitPrice := il.product.ListPrice
+			if il.product.CustomerPrice != nil {
+				unitPrice = *il.product.CustomerPrice
+			}
+			o.Lines = append(o.Lines, Line{
+				ID:                  uuid.NewString(),
+				LineNo:              i + 1,
+				ProductID:           il.product.ProductID,
+				ProductCode:         il.product.Code,
+				ProductName:         il.product.Name,
+				Unit:                il.product.Unit,
+				Quantity:            il.quantity,
+				UnitPrice:           unitPrice,
+				TaxRate:             il.product.TaxRate,
+				Amount:              unitPrice * il.quantity,
+				AllocatedQuantity:   0,
+				ShippedQuantity:     0,
+				BackorderedQuantity: il.quantity,
+			})
+		}
+		o.Subtotal, o.Tax = sumOrderTotals(o.Lines)
+		o.Total = o.Subtotal + o.Tax
+		orders = append(orders, o)
+	}
+	if err := s.store.CreateMany(ctx, actor.TenantID, orders, actor.UserID); err != nil {
+		return ImportResult{}, err
+	}
+	return ImportResult{Imported: len(orders), Errors: []ImportError{}}, nil
 }
 
 // lineField は明細の項目名を返す(例: lines[0].quantity)。

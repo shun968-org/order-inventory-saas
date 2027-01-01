@@ -1,10 +1,15 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 
 	"example.com/order-inventory-saas/internal/order"
+	"example.com/order-inventory-saas/internal/platform"
 )
+
+// maxImportSize は発注 CSV の取り込みで受け取る multipart 全体の上限(1 MiB)。
+const maxImportSize = 1 << 20
 
 // handleListSalesOrders は受注の一覧を返す。admin と sales だけ。
 func (a *api) handleListSalesOrders(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +94,41 @@ func (a *api) handleConfirmSalesOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, o)
+}
+
+// handleImportSalesOrders は発注 CSV を取り込む。admin と sales だけ。
+// multipart/form-data のフィールド file を読む。全体の上限は 1 MiB。
+func (a *api) handleImportSalesOrders(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	r.Body = http.MaxBytesReader(w, r.Body, maxImportSize)
+	if err := r.ParseMultipartForm(maxImportSize); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusBadRequest, "validation_failed", platform.ErrValidation.Error(),
+				[]platform.ValidationError{{Field: "file", Reason: "too_large"}})
+			return
+		}
+		writeError(w, http.StatusBadRequest, "validation_failed", platform.ErrValidation.Error(),
+			[]platform.ValidationError{{Field: "file", Reason: "required"}})
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "validation_failed", platform.ErrValidation.Error(),
+			[]platform.ValidationError{{Field: "file", Reason: "required"}})
+		return
+	}
+	defer file.Close()
+
+	res, err := a.orders.Import(ctx, platformActor(ctx), file)
+	if err != nil {
+		writeServiceError(ctx, w, err)
+		return
+	}
+	if res.Errors == nil {
+		res.Errors = []order.ImportError{}
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // handleCancelSalesOrder は受注を取り消す。admin と sales だけ。ボディはない。

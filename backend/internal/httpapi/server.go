@@ -10,10 +10,13 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"example.com/order-inventory-saas/internal/audit"
 	"example.com/order-inventory-saas/internal/auth"
+	"example.com/order-inventory-saas/internal/billing"
 	"example.com/order-inventory-saas/internal/customer"
+	"example.com/order-inventory-saas/internal/dashboard"
 	"example.com/order-inventory-saas/internal/inventory"
 	"example.com/order-inventory-saas/internal/order"
 	"example.com/order-inventory-saas/internal/platform"
@@ -70,6 +73,7 @@ type OrderService interface {
 	Update(ctx context.Context, actor platform.Actor, id string, in order.UpdateInput) (order.SalesOrder, error)
 	Confirm(ctx context.Context, actor platform.Actor, id string) (order.SalesOrder, error)
 	Cancel(ctx context.Context, actor platform.Actor, id string) (order.SalesOrder, error)
+	Import(ctx context.Context, actor platform.Actor, r io.Reader) (order.ImportResult, error)
 }
 
 // ShippingService は、ハンドラが使う出荷の境界。*shipping.Service がこれを満たす。
@@ -81,6 +85,21 @@ type ShippingService interface {
 	Ship(ctx context.Context, actor platform.Actor, id string) (shipping.Shipment, error)
 }
 
+// BillingService は、ハンドラが使う締めと請求の境界。*billing.Service がこれを満たす。
+type BillingService interface {
+	ListClosings(ctx context.Context, actor platform.Actor, p billing.ListParams) ([]billing.Closing, string, error)
+	RunClosing(ctx context.Context, actor platform.Actor, in billing.RunClosingInput) (billing.Closing, error)
+	ListInvoices(ctx context.Context, actor platform.Actor, f billing.InvoiceFilter) ([]billing.Invoice, string, error)
+	GetInvoice(ctx context.Context, actor platform.Actor, id string) (billing.Invoice, error)
+	InvoicePDF(ctx context.Context, actor platform.Actor, id string) ([]byte, string, error)
+	ExportInvoicesCSV(ctx context.Context, actor platform.Actor, f billing.InvoiceFilter) ([]byte, error)
+}
+
+// DashboardService は、ハンドラが使うダッシュボードの境界。*dashboard.Service がこれを満たす。
+type DashboardService interface {
+	Summary(ctx context.Context, actor platform.Actor) (dashboard.Summary, error)
+}
+
 // Deps はハンドラが使う依存。
 type Deps struct {
 	Users     UserService
@@ -89,6 +108,8 @@ type Deps struct {
 	Inventory InventoryService
 	Orders    OrderService
 	Shipments ShippingService
+	Billing   BillingService
+	Dashboard DashboardService
 	Audit     audit.Store
 	DevEmail  string
 }
@@ -101,6 +122,8 @@ type api struct {
 	inventory InventoryService
 	orders    OrderService
 	shipments ShippingService
+	billing   BillingService
+	dashboard DashboardService
 	audit     audit.Store
 }
 
@@ -114,6 +137,8 @@ func NewHandler(deps Deps) http.Handler {
 		inventory: deps.Inventory,
 		orders:    deps.Orders,
 		shipments: deps.Shipments,
+		billing:   deps.Billing,
+		dashboard: deps.Dashboard,
 		audit:     deps.Audit,
 	}
 
@@ -159,6 +184,7 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("PATCH /api/v1/sales-orders/{id}", a.handleUpdateSalesOrder)
 	mux.HandleFunc("POST /api/v1/sales-orders/{id}/confirm", a.handleConfirmSalesOrder)
 	mux.HandleFunc("POST /api/v1/sales-orders/{id}/cancel", a.handleCancelSalesOrder)
+	mux.HandleFunc("POST /api/v1/sales-orders/import", a.handleImportSalesOrders)
 
 	// 出荷
 	mux.HandleFunc("GET /api/v1/shipments", a.handleListShipments)
@@ -166,6 +192,18 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/v1/shipments/{id}", a.handleGetShipment)
 	mux.HandleFunc("PATCH /api/v1/shipments/{id}", a.handleUpdateShipment)
 	mux.HandleFunc("POST /api/v1/shipments/{id}/ship", a.handleShipShipment)
+
+	// 締めと請求
+	mux.HandleFunc("GET /api/v1/closings", a.handleListClosings)
+	mux.HandleFunc("POST /api/v1/closings", a.handleRunClosing)
+	mux.HandleFunc("GET /api/v1/invoices", a.handleListInvoices)
+	// リテラルの export.csv は ServeMux が {id} より優先する。読みやすいよう先に登録する。
+	mux.HandleFunc("GET /api/v1/invoices/export.csv", a.handleExportInvoicesCSV)
+	mux.HandleFunc("GET /api/v1/invoices/{id}", a.handleGetInvoice)
+	mux.HandleFunc("GET /api/v1/invoices/{id}/pdf", a.handleInvoicePDF)
+
+	// その他
+	mux.HandleFunc("GET /api/v1/dashboard/summary", a.handleDashboardSummary)
 
 	return auth.Middleware(deps.Users, deps.DevEmail, mux)
 }
@@ -234,6 +272,7 @@ func writeError(w http.ResponseWriter, status int, code, message string, details
 // どれにも当てはまらないエラーは、ログに残して 500 にする(中身は応答に出さない)。
 func writeServiceError(ctx context.Context, w http.ResponseWriter, err error) {
 	var verr *platform.ValidationError
+	var cerr *order.CreditLimitExceededError
 	switch {
 	case errors.As(err, &verr):
 		writeError(w, http.StatusBadRequest, "validation_failed", platform.ErrValidation.Error(),
@@ -261,6 +300,15 @@ func writeServiceError(ctx context.Context, w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_transition", err.Error(), nil)
 	case errors.Is(err, platform.ErrInsufficientAllocation):
 		writeError(w, http.StatusUnprocessableEntity, "insufficient_allocation", err.Error(), nil)
+	case errors.As(err, &cerr):
+		writeError(w, http.StatusUnprocessableEntity, "credit_limit_exceeded", err.Error(),
+			[]map[string]any{{
+				"field":     "total",
+				"reason":    "credit_limit",
+				"limit":     cerr.Limit,
+				"current":   cerr.Current,
+				"requested": cerr.Requested,
+			}})
 	case errors.Is(err, platform.ErrInvalidCursor):
 		writeError(w, http.StatusBadRequest, "validation_failed", platform.ErrInvalidCursor.Error(),
 			[]platform.ValidationError{{Field: "cursor", Reason: "invalid"}})
@@ -387,9 +435,30 @@ func (a *api) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// from はその日の 0 時(UTC)以上、to は翌日の 0 時(UTC)未満で絞る。
+	var from, to time.Time
+	if raw := q.Get("from"); raw != "" {
+		d, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			writeInvalidField(w, "from")
+			return
+		}
+		from = d.UTC()
+	}
+	if raw := q.Get("to"); raw != "" {
+		d, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			writeInvalidField(w, "to")
+			return
+		}
+		to = d.UTC().AddDate(0, 0, 1)
+	}
+
 	items, nextCursor, err := a.audit.List(ctx, id.TenantID, audit.Filter{
 		EntityType: q.Get("entity_type"),
 		EntityID:   q.Get("entity_id"),
+		From:       from,
+		To:         to,
 		Limit:      limit,
 		Cursor:     q.Get("cursor"),
 	})

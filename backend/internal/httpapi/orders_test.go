@@ -182,6 +182,149 @@ func TestCancelSalesOrder(t *testing.T) {
 	}
 }
 
+func TestImportSalesOrders(t *testing.T) {
+	// Arrange
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\nC-001,2027-01-05,2027-01-10,P-001,10\n"
+	fake := &fakeOrderService{importRes: order.ImportResult{Imported: 1}}
+	h := newStage1Handler(t, stage1Deps{orders: fake})
+
+	// Act
+	rec := doMultipart(t, h, "/api/v1/sales-orders/import", "sales@example.com", "file", "orders.csv", csv)
+
+	// Assert
+	if rec.Code != http.StatusOK {
+		t.Fatalf("200 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !fake.importCalled {
+		t.Fatal("取り込みの業務層が呼ばれるはず")
+	}
+	if fake.lastImportActor.Role != platform.RoleSales {
+		t.Fatalf("Actor が違う: %+v", fake.lastImportActor)
+	}
+	if string(fake.lastImportCSV) != csv {
+		t.Fatalf("渡した CSV が違う: got %q", fake.lastImportCSV)
+	}
+	var body struct {
+		Imported int                 `json:"imported"`
+		Errors   []order.ImportError `json:"errors"`
+	}
+	decodeJSONBody(t, rec, &body)
+	if body.Imported != 1 {
+		t.Fatalf("imported が違う: %+v", body)
+	}
+	if body.Errors == nil || len(body.Errors) != 0 {
+		t.Fatalf("errors は空配列のはず: %s", rec.Body.String())
+	}
+}
+
+func TestImportSalesOrdersWithErrors(t *testing.T) {
+	// Arrange
+	fake := &fakeOrderService{importRes: order.ImportResult{
+		Imported: 0,
+		Errors: []order.ImportError{
+			{Row: 3, Field: "product_code", Reason: "not_found"},
+			{Row: 4, Field: "quantity", Reason: "out_of_range"},
+		},
+	}}
+	h := newStage1Handler(t, stage1Deps{orders: fake})
+
+	// Act
+	rec := doMultipart(t, h, "/api/v1/sales-orders/import", "admin@example.com", "file", "orders.csv", "bad")
+
+	// Assert
+	if rec.Code != http.StatusOK {
+		t.Fatalf("200 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var body order.ImportResult
+	decodeJSONBody(t, rec, &body)
+	if body.Imported != 0 || len(body.Errors) != 2 || body.Errors[0].Row != 3 || body.Errors[1].Field != "quantity" {
+		t.Fatalf("取り込み結果が違う: %+v", body)
+	}
+}
+
+func TestImportSalesOrdersWithoutFileIs400(t *testing.T) {
+	// Arrange
+	fake := &fakeOrderService{}
+	h := newStage1Handler(t, stage1Deps{orders: fake})
+
+	// Act
+	rec := doMultipart(t, h, "/api/v1/sales-orders/import", "sales@example.com", "", "", "")
+
+	// Assert
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("400 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	body := decodeError(t, rec)
+	if body.Error.Code != "validation_failed" || len(body.Error.Details) != 1 ||
+		body.Error.Details[0].Field != "file" || body.Error.Details[0].Reason != "required" {
+		t.Fatalf("エラーが違う: %+v", body.Error)
+	}
+	if fake.importCalled {
+		t.Fatal("file がなければ業務層を呼ばない")
+	}
+}
+
+func TestImportSalesOrdersWarehouseIsForbidden(t *testing.T) {
+	// Arrange
+	fake := &fakeOrderService{}
+	h := newStage1Handler(t, stage1Deps{orders: fake})
+
+	// Act
+	rec := doMultipart(t, h, "/api/v1/sales-orders/import", "warehouse@example.com", "file", "orders.csv", "csv")
+
+	// Assert
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("403 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeError(t, rec); body.Error.Code != "forbidden" {
+		t.Fatalf("code は forbidden のはず: got %q", body.Error.Code)
+	}
+	if fake.importCalled {
+		t.Fatal("権限のないロールでは業務層を呼ばない")
+	}
+}
+
+func TestConfirmSalesOrderCreditLimitExceeded(t *testing.T) {
+	// Arrange
+	fake := &fakeOrderService{confirmErr: &order.CreditLimitExceededError{Limit: 1000000, Current: 900000, Requested: 250000}}
+	h := newStage1Handler(t, stage1Deps{orders: fake})
+
+	// Act
+	rec := do(t, h, http.MethodPost, "/api/v1/sales-orders/o1/confirm", "sales@example.com", "")
+
+	// Assert
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("422 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Details []struct {
+				Field     string `json:"field"`
+				Reason    string `json:"reason"`
+				Limit     int64  `json:"limit"`
+				Current   int64  `json:"current"`
+				Requested int64  `json:"requested"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	decodeJSONBody(t, rec, &body)
+	if body.Error.Code != "credit_limit_exceeded" {
+		t.Fatalf("code は credit_limit_exceeded のはず: got %q", body.Error.Code)
+	}
+	if body.Error.Message != "与信限度額を超えるため確認できません" {
+		t.Fatalf("message が違う: got %q", body.Error.Message)
+	}
+	if len(body.Error.Details) != 1 {
+		t.Fatalf("details が 1 件のはず: %+v", body.Error.Details)
+	}
+	d := body.Error.Details[0]
+	if d.Field != "total" || d.Reason != "credit_limit" || d.Limit != 1000000 || d.Current != 900000 || d.Requested != 250000 {
+		t.Fatalf("details が違う: %+v", d)
+	}
+}
+
 func TestOrdersRoleRestrictions(t *testing.T) {
 	cases := []struct {
 		name   string

@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"example.com/order-inventory-saas/internal/audit"
+	"example.com/order-inventory-saas/internal/billing"
 	"example.com/order-inventory-saas/internal/bootstrap"
 	"example.com/order-inventory-saas/internal/customer"
+	"example.com/order-inventory-saas/internal/dashboard"
 	"example.com/order-inventory-saas/internal/httpapi"
 	"example.com/order-inventory-saas/internal/inventory"
 	"example.com/order-inventory-saas/internal/order"
@@ -86,6 +88,8 @@ func run() error {
 		Inventory: inventory.NewService(inventory.NewPostgresStore(db)),
 		Orders:    order.NewService(order.NewPostgresStore(db)),
 		Shipments: shipping.NewService(shipping.NewPostgresStore(db)),
+		Billing:   billing.NewService(billing.NewPostgresStore(db)),
+		Dashboard: dashboard.NewService(dashboard.NewPostgresStore(db), time.Now),
 		Audit:     auditStore,
 		DevEmail:  user.NormalizeEmail(os.Getenv("AUTH_DEV_EMAIL")),
 	})

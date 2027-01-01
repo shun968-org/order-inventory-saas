@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"example.com/order-inventory-saas/internal/audit"
+	"example.com/order-inventory-saas/internal/billing"
 	"example.com/order-inventory-saas/internal/customer"
+	"example.com/order-inventory-saas/internal/dashboard"
 	"example.com/order-inventory-saas/internal/inventory"
 	"example.com/order-inventory-saas/internal/order"
 	"example.com/order-inventory-saas/internal/platform"
@@ -146,6 +150,33 @@ func do(t *testing.T, h http.Handler, method, path, email, body string) *httptes
 		req = httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if email != "" {
+		req.Header.Set("x-amzn-oidc-data", oidcHeader(email))
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// doMultipart は multipart/form-data のリクエストを送る。field が空ならファイルを付けない。
+func doMultipart(t *testing.T, h http.Handler, path, email, field, filename, content string) *httptest.ResponseRecorder {
+	t.Helper()
+	var body strings.Builder
+	writer := multipart.NewWriter(&body)
+	if field != "" {
+		part, err := writer.CreateFormFile(field, filename)
+		if err != nil {
+			t.Fatalf("multipart のファイルを作れない: %v", err)
+		}
+		if _, err := part.Write([]byte(content)); err != nil {
+			t.Fatalf("multipart のファイルに書けない: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("multipart を閉じられない: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body.String()))
+	req.Header.Set("Content-Type", writer.FormDataContentType())
 	if email != "" {
 		req.Header.Set("x-amzn-oidc-data", oidcHeader(email))
 	}
@@ -425,13 +456,18 @@ type fakeOrderService struct {
 	confirmErr   error
 	cancelRes    order.SalesOrder
 	cancelErr    error
+	importRes    order.ImportResult
+	importErr    error
 
-	called     bool
-	lastActor  platform.Actor
-	lastFilter order.ListFilter
-	lastID     string
-	lastCreate order.CreateInput
-	lastUpdate order.UpdateInput
+	called          bool
+	lastActor       platform.Actor
+	lastFilter      order.ListFilter
+	lastID          string
+	lastCreate      order.CreateInput
+	lastUpdate      order.UpdateInput
+	importCalled    bool
+	lastImportActor platform.Actor
+	lastImportCSV   []byte
 }
 
 func (f *fakeOrderService) List(_ context.Context, actor platform.Actor, filter order.ListFilter) ([]order.SalesOrder, string, error) {
@@ -480,6 +516,108 @@ func (f *fakeOrderService) Cancel(_ context.Context, actor platform.Actor, id st
 		return order.SalesOrder{}, f.cancelErr
 	}
 	return f.cancelRes, nil
+}
+
+func (f *fakeOrderService) Import(_ context.Context, actor platform.Actor, r io.Reader) (order.ImportResult, error) {
+	data, _ := io.ReadAll(r)
+	f.called, f.importCalled, f.lastImportActor, f.lastImportCSV = true, true, actor, data
+	if f.importErr != nil {
+		return order.ImportResult{}, f.importErr
+	}
+	return f.importRes, nil
+}
+
+// fakeBillingService は BillingService のテスト用の実装。
+type fakeBillingService struct {
+	closings     []billing.Closing
+	closingsNext string
+	closingsErr  error
+	closingRes   billing.Closing
+	closingErr   error
+	invoices     []billing.Invoice
+	invoicesNext string
+	invoicesErr  error
+	invoiceRes   billing.Invoice
+	invoiceErr   error
+	pdf          []byte
+	pdfFilename  string
+	pdfErr       error
+	csv          []byte
+	csvErr       error
+
+	called        bool
+	lastActor     platform.Actor
+	lastList      billing.ListParams
+	lastID        string
+	lastClosing   billing.RunClosingInput
+	lastFilter    billing.InvoiceFilter
+	csvCalled     bool
+	lastCSVFilter billing.InvoiceFilter
+}
+
+func (f *fakeBillingService) ListClosings(_ context.Context, actor platform.Actor, p billing.ListParams) ([]billing.Closing, string, error) {
+	f.called, f.lastActor, f.lastList = true, actor, p
+	if f.closingsErr != nil {
+		return nil, "", f.closingsErr
+	}
+	return f.closings, f.closingsNext, nil
+}
+
+func (f *fakeBillingService) RunClosing(_ context.Context, actor platform.Actor, in billing.RunClosingInput) (billing.Closing, error) {
+	f.called, f.lastActor, f.lastClosing = true, actor, in
+	if f.closingErr != nil {
+		return billing.Closing{}, f.closingErr
+	}
+	return f.closingRes, nil
+}
+
+func (f *fakeBillingService) ListInvoices(_ context.Context, actor platform.Actor, filter billing.InvoiceFilter) ([]billing.Invoice, string, error) {
+	f.called, f.lastActor, f.lastFilter = true, actor, filter
+	if f.invoicesErr != nil {
+		return nil, "", f.invoicesErr
+	}
+	return f.invoices, f.invoicesNext, nil
+}
+
+func (f *fakeBillingService) GetInvoice(_ context.Context, actor platform.Actor, id string) (billing.Invoice, error) {
+	f.called, f.lastActor, f.lastID = true, actor, id
+	if f.invoiceErr != nil {
+		return billing.Invoice{}, f.invoiceErr
+	}
+	return f.invoiceRes, nil
+}
+
+func (f *fakeBillingService) InvoicePDF(_ context.Context, actor platform.Actor, id string) ([]byte, string, error) {
+	f.called, f.lastActor, f.lastID = true, actor, id
+	if f.pdfErr != nil {
+		return nil, "", f.pdfErr
+	}
+	return f.pdf, f.pdfFilename, nil
+}
+
+func (f *fakeBillingService) ExportInvoicesCSV(_ context.Context, actor platform.Actor, filter billing.InvoiceFilter) ([]byte, error) {
+	f.called, f.csvCalled, f.lastActor, f.lastCSVFilter = true, true, actor, filter
+	if f.csvErr != nil {
+		return nil, f.csvErr
+	}
+	return f.csv, nil
+}
+
+// fakeDashboardService は DashboardService のテスト用の実装。
+type fakeDashboardService struct {
+	result dashboard.Summary
+	err    error
+
+	called    bool
+	lastActor platform.Actor
+}
+
+func (f *fakeDashboardService) Summary(_ context.Context, actor platform.Actor) (dashboard.Summary, error) {
+	f.called, f.lastActor = true, actor
+	if f.err != nil {
+		return dashboard.Summary{}, f.err
+	}
+	return f.result, nil
 }
 
 // fakeShippingService は ShippingService のテスト用の実装。
@@ -560,6 +698,8 @@ type stage1Deps struct {
 	inventory *fakeInventoryService
 	orders    *fakeOrderService
 	shipments *fakeShippingService
+	billing   *fakeBillingService
+	dashboard *fakeDashboardService
 }
 
 // newStage1Handler は、3 ロールのユーザーと段階 1 のフェイクを入れたハンドラを作る。
@@ -581,6 +721,12 @@ func newStage1Handler(t *testing.T, d stage1Deps) http.Handler {
 	if d.shipments == nil {
 		d.shipments = &fakeShippingService{}
 	}
+	if d.billing == nil {
+		d.billing = &fakeBillingService{}
+	}
+	if d.dashboard == nil {
+		d.dashboard = &fakeDashboardService{}
+	}
 	return NewHandler(Deps{
 		Users:     &fakeUserService{users: allRolesUsers()},
 		Customers: d.customers,
@@ -588,6 +734,8 @@ func newStage1Handler(t *testing.T, d stage1Deps) http.Handler {
 		Inventory: d.inventory,
 		Orders:    d.orders,
 		Shipments: d.shipments,
+		Billing:   d.billing,
+		Dashboard: d.dashboard,
 		Audit:     &fakeAuditStore{},
 	})
 }

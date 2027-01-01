@@ -212,6 +212,11 @@ func (s *PostgresStore) Create(ctx context.Context, tenantID string, sh Shipment
 			return &platform.ValidationError{Field: "shipped_on", Reason: "invalid"}
 		}
 
+		// 締め済みの期間に出荷日が入る出荷は作れない。
+		if err := ensureOpenPeriodTx(ctx, tx, sh.ShippedOn); err != nil {
+			return err
+		}
+
 		// 受注は confirmed か partially_shipped のときだけ出荷できる。
 		var orderStatus string
 		err = tx.QueryRow(ctx,
@@ -288,9 +293,10 @@ func (s *PostgresStore) Update(ctx context.Context, tenantID string, sh Shipment
 	}
 	return s.db.WithTenant(ctx, tenantID, func(ctx context.Context, tx platform.TenantTx) error {
 		var salesOrderID, status string
+		var currentShippedOn time.Time
 		err := tx.QueryRow(ctx,
-			`SELECT sales_order_id, status FROM shipments WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, sh.ID,
-		).Scan(&salesOrderID, &status)
+			`SELECT sales_order_id, status, shipped_on FROM shipments WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, sh.ID,
+		).Scan(&salesOrderID, &status, &currentShippedOn)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -299,6 +305,14 @@ func (s *PostgresStore) Update(ctx context.Context, tenantID string, sh Shipment
 		}
 		if status != string(StatusDraft) {
 			return ErrInvalidTransition
+		}
+
+		// 現在の出荷日と変更後の出荷日が、どちらも締め済みの期間に入っていないことを確かめる。
+		if err := ensureOpenPeriodTx(ctx, tx, currentShippedOn.Format("2006-01-02")); err != nil {
+			return err
+		}
+		if err := ensureOpenPeriodTx(ctx, tx, sh.ShippedOn); err != nil {
+			return err
 		}
 
 		var orderStatus string
@@ -392,9 +406,10 @@ func (s *PostgresStore) Ship(ctx context.Context, tenantID, id, actorID string) 
 	return s.db.WithTenant(ctx, tenantID, func(ctx context.Context, tx platform.TenantTx) error {
 		// 出荷をロックして状態を確かめる。
 		var salesOrderID, status string
+		var shippedOn time.Time
 		err := tx.QueryRow(ctx,
-			`SELECT sales_order_id, status FROM shipments WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, id,
-		).Scan(&salesOrderID, &status)
+			`SELECT sales_order_id, status, shipped_on FROM shipments WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, id,
+		).Scan(&salesOrderID, &status, &shippedOn)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -403,6 +418,10 @@ func (s *PostgresStore) Ship(ctx context.Context, tenantID, id, actorID string) 
 		}
 		if status != string(StatusDraft) {
 			return ErrInvalidTransition
+		}
+		// 締め済みの期間に出荷日がある出荷は確定できない。
+		if err := ensureOpenPeriodTx(ctx, tx, shippedOn.Format("2006-01-02")); err != nil {
+			return err
 		}
 
 		// 受注をロックして、同じ受注の出荷確定を直列にする。
@@ -551,6 +570,28 @@ func (s *PostgresStore) Ship(ctx context.Context, tenantID, id, actorID string) 
 		}
 		return nil
 	})
+}
+
+// ensureOpenPeriodTx は、出荷日が締め済み(closed)の期間に入っていないことを確かめる。
+// 締め済みの期間に出荷日が入っていれば platform.ErrInvalidTransition を包むエラーを返す。
+func ensureOpenPeriodTx(ctx context.Context, tx platform.TenantTx, shippedOn string) error {
+	if shippedOn == "" {
+		return nil
+	}
+	var closed bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM closings
+		   WHERE tenant_id = $1 AND status = 'closed'
+		     AND period_start <= $2::text::date AND period_end >= $2::text::date
+		 )`, shippedOn,
+	).Scan(&closed); err != nil {
+		return fmt.Errorf("締め済みの期間を確認できない: %w", err)
+	}
+	if closed {
+		return fmt.Errorf("締め済みの期間の出荷は変更できない: %w", platform.ErrInvalidTransition)
+	}
+	return nil
 }
 
 // loadShipLinesTx は出荷明細を Ship で使う形で読み取る。

@@ -64,6 +64,87 @@ func TestListAuditLogs(t *testing.T) {
 	}
 }
 
+func TestListAuditLogsFromTo(t *testing.T) {
+	// Arrange
+	admin := testUser("admin@example.com", user.RoleAdmin)
+	svc := &fakeUserService{users: map[string]user.User{admin.Email: admin}}
+	auditStore := &fakeAuditStore{}
+	h := newTestHandler(t, svc, auditStore, "")
+
+	// Act
+	rec := do(t, h, http.MethodGet, "/api/v1/audit-logs?from=2027-01-05&to=2027-01-31", "admin@example.com", "")
+
+	// Assert
+	if rec.Code != http.StatusOK {
+		t.Fatalf("200 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	wantFrom := time.Date(2027, 1, 5, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	if !auditStore.lastFilter.From.Equal(wantFrom) || auditStore.lastFilter.From.Location() != time.UTC {
+		t.Fatalf("from は 2027-01-05 の 0 時 UTC のはず: got %v", auditStore.lastFilter.From)
+	}
+	if !auditStore.lastFilter.To.Equal(wantTo) || auditStore.lastFilter.To.Location() != time.UTC {
+		t.Fatalf("to は 2027-02-01 の 0 時 UTC のはず: got %v", auditStore.lastFilter.To)
+	}
+}
+
+func TestListAuditLogsWithoutFromTo(t *testing.T) {
+	// Arrange
+	admin := testUser("admin@example.com", user.RoleAdmin)
+	svc := &fakeUserService{users: map[string]user.User{admin.Email: admin}}
+	auditStore := &fakeAuditStore{}
+	h := newTestHandler(t, svc, auditStore, "")
+
+	// Act
+	rec := do(t, h, http.MethodGet, "/api/v1/audit-logs", "admin@example.com", "")
+
+	// Assert
+	if rec.Code != http.StatusOK {
+		t.Fatalf("200 のはず: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !auditStore.lastFilter.From.IsZero() || !auditStore.lastFilter.To.IsZero() {
+		t.Fatalf("from / to はゼロ値のはず: %+v", auditStore.lastFilter)
+	}
+}
+
+func TestListAuditLogsInvalidFromTo(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		field string
+	}{
+		{"from が不正", "from=2027-13-01", "from"},
+		{"from が形式違い", "from=2027/01/05", "from"},
+		{"to が不正", "to=not-a-date", "to"},
+		{"to が形式違い", "to=20270131", "to"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			admin := testUser("admin@example.com", user.RoleAdmin)
+			svc := &fakeUserService{users: map[string]user.User{admin.Email: admin}}
+			auditStore := &fakeAuditStore{}
+			h := newTestHandler(t, svc, auditStore, "")
+
+			// Act
+			rec := do(t, h, http.MethodGet, "/api/v1/audit-logs?"+tc.query, "admin@example.com", "")
+
+			// Assert
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("400 のはず: got %d (%s)", rec.Code, rec.Body.String())
+			}
+			body := decodeError(t, rec)
+			if body.Error.Code != "validation_failed" || len(body.Error.Details) != 1 ||
+				body.Error.Details[0].Field != tc.field || body.Error.Details[0].Reason != "invalid" {
+				t.Fatalf("エラーが違う: %+v", body.Error)
+			}
+			if auditStore.called {
+				t.Fatal("from / to が不正なら保存先を呼ばない")
+			}
+		})
+	}
+}
+
 func TestListAuditLogsDefaultPage(t *testing.T) {
 	// Arrange
 	admin := testUser("admin@example.com", user.RoleAdmin)

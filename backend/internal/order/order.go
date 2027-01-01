@@ -22,6 +22,36 @@ var (
 // 業務パッケージ共通の platform.ValidationError の別名。
 type ValidationError = platform.ValidationError
 
+// CreditLimitExceededError は、取引先の与信限度額を超えるため受注を確認できないことを表す(R3)。
+// HTTP 層は errors.As で取り出し、details の limit / current / requested に使う。
+type CreditLimitExceededError struct {
+	Limit     int64 `json:"limit"`
+	Current   int64 `json:"current"`
+	Requested int64 `json:"requested"`
+}
+
+func (e *CreditLimitExceededError) Error() string {
+	return "与信限度額を超えるため確認できません"
+}
+
+// Unwrap は errors.Is(err, platform.ErrCreditLimitExceeded) で判定できるようにする。
+func (e *CreditLimitExceededError) Unwrap() error {
+	return platform.ErrCreditLimitExceeded
+}
+
+// ImportError は、発注 CSV の 1 行の誤りを表す。Row はヘッダーを 1 行目として数えた行番号。
+type ImportError struct {
+	Row    int    `json:"row"`
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+// ImportResult は、発注 CSV の取り込みの結果。誤りがあれば Imported は 0 になる。
+type ImportResult struct {
+	Imported int           `json:"imported"`
+	Errors   []ImportError `json:"errors"`
+}
+
 // Status は受注の状態(docs/domain-model.md の状態遷移)。
 type Status string
 
@@ -146,6 +176,14 @@ type ListFilter struct {
 	Cursor        string
 }
 
+// CustomerInfo は発注 CSV の取り込みでコードから引く取引先の情報。
+type CustomerInfo struct {
+	ID     string
+	Code   string
+	Name   string
+	Status string
+}
+
 // ProductInfo は受注の単価と税を決めるために引く商品の情報(R1)。
 // CustomerPrice は取引先別単価で、登録がなければ nil。
 type ProductInfo struct {
@@ -173,13 +211,26 @@ type Store interface {
 	// LookupProduct は単価と税を決めるための商品の情報を返す。
 	// 取引先または商品が無ければ ValidationError(not_found)を返す。
 	LookupProduct(ctx context.Context, tenantID, customerID, productID string) (ProductInfo, error)
+	// LookupCustomerByCode は発注 CSV の取り込みのためにコードで取引先を引く。
+	// 無ければ ValidationError(customer_code, not_found)を返す。
+	LookupCustomerByCode(ctx context.Context, tenantID, code string) (CustomerInfo, error)
+	// LookupProductByCode は発注 CSV の取り込みのためにコードで商品を引く。
+	// 取引先別単価も付ける(取引先が空なら付けない)。無ければ ValidationError(product_code, not_found)を返す。
+	LookupProductByCode(ctx context.Context, tenantID, customerID, code string) (ProductInfo, error)
 	// Create は受注番号を採番し、受注と明細を登録し、監査ログ order.created を記録する。
+	// 受注日が締め済みの期間なら ErrInvalidTransition。
 	Create(ctx context.Context, tenantID string, o SalesOrder, actorID string) error
+	// CreateMany は複数の受注を 1 つのトランザクションで作る(発注 CSV の取り込み)。
+	// 1 件でも締め済みの期間なら全体をロールバックして ErrInvalidTransition。
+	CreateMany(ctx context.Context, tenantID string, orders []SalesOrder, actorID string) error
 	// Update は下書きの受注のヘッダと明細を入れ替え、監査ログ order.updated を記録する。
 	// 下書きでなければ ErrInvalidTransition、無ければ ErrNotFound。
+	// 変更前または変更後の受注日が締め済みの期間なら ErrInvalidTransition。
 	Update(ctx context.Context, tenantID string, o SalesOrder, actorID string, before SalesOrder) error
-	// Confirm は下書きの受注を確認し、在庫をロックして引当て、confirmed にして監査ログ order.confirmed を記録する。
+	// Confirm は下書きの受注を確認し、与信を確認して在庫をロックし引当て、confirmed にして監査ログ order.confirmed を記録する。
+	// 受注日が締め済みの期間なら ErrInvalidTransition、与信超過なら *CreditLimitExceededError。
 	Confirm(ctx context.Context, tenantID, id, actorID string) error
 	// Cancel は出荷前の受注を取り消し、有効な引当を解除して監査ログ order.cancelled を記録する。
+	// 受注日が締め済みの期間なら ErrInvalidTransition。
 	Cancel(ctx context.Context, tenantID, id, actorID string) error
 }

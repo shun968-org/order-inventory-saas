@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,18 +28,21 @@ type fakeStore struct {
 	listCursor      string
 	lastCreate      SalesOrder
 	lastCreateActor string
+	lastCreateMany  []SalesOrder
+	createManyActor string
 	lastUpdate      SalesOrder
 	lastUpdatePrev  SalesOrder
 	lastUpdateActor string
 	lastActionID    string
 	lastActionActor string
 
-	createErr  error
-	updateErr  error
-	confirmErr error
-	cancelErr  error
-	getErr     error
-	listErr    error
+	createErr     error
+	createManyErr error
+	updateErr     error
+	confirmErr    error
+	cancelErr     error
+	getErr        error
+	listErr       error
 }
 
 type fakeCustomer struct {
@@ -122,6 +126,59 @@ func (f *fakeStore) LookupProduct(_ context.Context, _, customerID, productID st
 		p.CustomerPrice = &v
 	}
 	return p, nil
+}
+
+func (f *fakeStore) LookupCustomerByCode(_ context.Context, _, code string) (CustomerInfo, error) {
+	f.callCounts["LookupCustomerByCode"]++
+	for id, c := range f.customers {
+		if c.code == code {
+			return CustomerInfo{ID: id, Code: c.code, Name: c.name, Status: c.status}, nil
+		}
+	}
+	return CustomerInfo{}, &ValidationError{Field: "customer_code", Reason: "not_found"}
+}
+
+func (f *fakeStore) LookupProductByCode(_ context.Context, _, customerID, code string) (ProductInfo, error) {
+	f.callCounts["LookupProductByCode"]++
+	var found *ProductInfo
+	for id, p := range f.products {
+		if p.Code == code {
+			cp := p
+			cp.ProductID = id
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		return ProductInfo{}, &ValidationError{Field: "product_code", Reason: "not_found"}
+	}
+	c, ok := f.customers[customerID]
+	if !ok {
+		return ProductInfo{}, &ValidationError{Field: "customer_code", Reason: "not_found"}
+	}
+	found.CustomerCode = c.code
+	found.CustomerName = c.name
+	found.CustomerStatus = c.status
+	if price, ok := f.prices[customerID+"/"+found.ProductID]; ok {
+		v := price
+		found.CustomerPrice = &v
+	}
+	return *found, nil
+}
+
+func (f *fakeStore) CreateMany(_ context.Context, _ string, orders []SalesOrder, actorID string) error {
+	f.callCounts["CreateMany"]++
+	f.lastCreateMany = append([]SalesOrder(nil), orders...)
+	f.createManyActor = actorID
+	if f.createManyErr != nil {
+		return f.createManyErr
+	}
+	for _, o := range orders {
+		f.seq++
+		o.OrderNo = fmt.Sprintf("SO-%s-%04d", o.OrderedOn[:4]+o.OrderedOn[5:7], f.seq)
+		f.orders[o.ID] = o
+	}
+	return nil
 }
 
 func (f *fakeStore) Create(_ context.Context, _ string, o SalesOrder, actorID string) error {
@@ -801,5 +858,250 @@ func TestServiceListPropagatesCursorError(t *testing.T) {
 	// Assert
 	if !errors.Is(err, platform.ErrInvalidCursor) {
 		t.Fatalf("カーソルのエラーがそのまま返るはず: got %v", err)
+	}
+}
+
+func TestServiceConfirmPropagatesCreditLimitAndClosedPeriodErrors(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	svc, store := newSeededService()
+	store.seedOrder(SalesOrder{ID: "order-1", OrderNo: "SO-202701-0001", Status: StatusDraft})
+
+	// Act: 与信超過のエラーを伝播する。
+	store.confirmErr = &CreditLimitExceededError{Limit: 1000, Current: 900, Requested: 200}
+	_, err := svc.Confirm(ctx, salesActor(), "order-1")
+
+	// Assert
+	var ce *CreditLimitExceededError
+	if !errors.As(err, &ce) {
+		t.Fatalf("CreditLimitExceededError が返るはず: got %v", err)
+	}
+	if !errors.Is(err, platform.ErrCreditLimitExceeded) {
+		t.Fatalf("platform.ErrCreditLimitExceeded で判定できるはず: got %v", err)
+	}
+	if ce.Limit != 1000 || ce.Current != 900 || ce.Requested != 200 {
+		t.Fatalf("与信の詳細が違う: %+v", ce)
+	}
+	if got, _ := store.Get(ctx, testTenantID, "order-1"); got.Status != StatusDraft {
+		t.Fatalf("与信超過の受注は draft のままのはず: got %q", got.Status)
+	}
+
+	// Act: 締め済み期間のエラーを伝播する。
+	store.confirmErr = fmt.Errorf("締め済みの期間の受注は変更できない: %w", platform.ErrInvalidTransition)
+	_, err = svc.Confirm(ctx, salesActor(), "order-1")
+
+	// Assert
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の確認は ErrInvalidTransition のはず: got %v", err)
+	}
+	if got, _ := store.Get(ctx, testTenantID, "order-1"); got.Status != StatusDraft {
+		t.Fatalf("締め済み期間の受注は draft のままのはず: got %q", got.Status)
+	}
+}
+
+func TestServiceImportRoles(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	svc, store := newSeededService()
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\nC001,2027-01-05,,P010,1\n"
+
+	// Act & Assert: warehouse は取り込めない。
+	_, err := svc.Import(ctx, warehouseActor(), strings.NewReader(csv))
+	if !errors.Is(err, platform.ErrForbidden) {
+		t.Fatalf("warehouse は取り込めないはず: got %v", err)
+	}
+	if len(store.callCounts) != 0 {
+		t.Fatalf("権限のない操作は Store を呼ばないはず: %v", store.callCounts)
+	}
+
+	// Act & Assert: sales と admin は取り込める。
+	for _, actor := range []platform.Actor{salesActor(), adminActor()} {
+		res, err := svc.Import(ctx, actor, strings.NewReader(csv))
+		if err != nil {
+			t.Fatalf("%s は取り込めるはず: %v", actor.Role, err)
+		}
+		if res.Imported != 1 {
+			t.Fatalf("1 件取り込まれるはず: got %+v", res)
+		}
+	}
+	if store.createManyActor != "actor-admin" {
+		t.Fatalf("操作者が Store に渡るはず: got %q", store.createManyActor)
+	}
+}
+
+func TestServiceImportInvalidHeaderAndSyntax(t *testing.T) {
+	cases := []struct {
+		name string
+		csv  string
+	}{
+		{"空のファイル", ""},
+		{"ヘッダーだけ違う", "code,ordered_on,requested_ship_on,product_code,quantity\nC001,2027-01-05,,P010,1\n"},
+		{"ヘッダーの列が足りない", "customer_code,ordered_on,requested_ship_on,product_code\n"},
+		{"ヘッダーの順番が違う", "ordered_on,customer_code,requested_ship_on,product_code,quantity\n"},
+		{"CSV の構文が壊れている", "customer_code,ordered_on,requested_ship_on,product_code,quantity\nC001,\"2027-01-05,,P010,1\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			ctx := context.Background()
+			svc, store := newSeededService()
+
+			// Act
+			_, err := svc.Import(ctx, salesActor(), strings.NewReader(tc.csv))
+
+			// Assert
+			var ve *ValidationError
+			if !errors.As(err, &ve) || ve.Field != "file" || ve.Reason != "invalid" {
+				t.Fatalf("ValidationError(file, invalid) のはず: got %v", err)
+			}
+			if store.callCounts["CreateMany"] != 0 {
+				t.Fatal("ヘッダーが不正なら登録しないはず")
+			}
+		})
+	}
+}
+
+func TestServiceImportCollectsAllErrorsAndRegistersNothing(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	svc, store := newSeededService()
+	store.seedCustomer("cust-disabled", "C002", "無効な取引先", "disabled")
+	store.seedProduct("prod-disabled", "P999", "無効な商品", "個", 100, 10, "disabled")
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\n" +
+		"C404,2027-01-05,,P010,1\n" + // 2: 取引先がない
+		"C002,2027-01-05,,P010,1\n" + // 3: 取引先が無効
+		"C001,2027-02-30,,P010,1\n" + // 4: 受注日が実在しない
+		"C001,2027-01-06,2027-01-04,P010,1\n" + // 5: 出荷希望日が受注日より前
+		"C001,2027-01-07,,P404,1\n" + // 6: 商品がない
+		"C001,2027-01-08,,P999,1\n" + // 7: 商品が無効
+		"C001,2027-01-09,,P010,abc\n" + // 8: 数量が整数でない
+		"C001,2027-01-10,,P010,0\n" + // 9: 数量が 0
+		"C001,2027-01-11,,P010,1\n" + // 10: 正常
+		"C001,2027-01-11,,P010,2\n" + // 11: 同じ受注で商品が重複
+		"C001,2027-01-12,,,1\n" + // 12: 商品コードが空
+		",2027-01-13,,P010,1\n" + // 13: 取引先コードが空
+		"C001,,,P010,1\n" + // 14: 受注日が空
+		"C001,2027-01-14,,P010\n" // 15: 数量の列が足りない
+
+	// Act
+	res, err := svc.Import(ctx, salesActor(), strings.NewReader(csv))
+
+	// Assert: Go のエラーにはせず、すべての誤りを行番号つきで返す。
+	if err != nil {
+		t.Fatalf("誤りは ImportResult で返すはず: %v", err)
+	}
+	want := []ImportError{
+		{Row: 2, Field: "customer_code", Reason: "not_found"},
+		{Row: 3, Field: "customer_code", Reason: "invalid"},
+		{Row: 4, Field: "ordered_on", Reason: "invalid"},
+		{Row: 5, Field: "requested_ship_on", Reason: "out_of_range"},
+		{Row: 6, Field: "product_code", Reason: "not_found"},
+		{Row: 7, Field: "product_code", Reason: "invalid"},
+		{Row: 8, Field: "quantity", Reason: "invalid"},
+		{Row: 9, Field: "quantity", Reason: "invalid"},
+		{Row: 11, Field: "product_code", Reason: "duplicate"},
+		{Row: 12, Field: "product_code", Reason: "required"},
+		{Row: 13, Field: "customer_code", Reason: "required"},
+		{Row: 14, Field: "ordered_on", Reason: "required"},
+		{Row: 15, Field: "quantity", Reason: "required"},
+	}
+	if res.Imported != 0 {
+		t.Fatalf("誤りがあれば Imported は 0 のはず: got %d", res.Imported)
+	}
+	if len(res.Errors) != len(want) {
+		t.Fatalf("誤りの件数が違う: got=%+v want=%+v", res.Errors, want)
+	}
+	for i := range want {
+		if res.Errors[i] != want[i] {
+			t.Fatalf("%d 件目の誤りが違う: got=%+v want=%+v", i+1, res.Errors[i], want[i])
+		}
+	}
+	if store.callCounts["CreateMany"] != 0 {
+		t.Fatal("誤りがあれば 1 件も登録しないはず")
+	}
+}
+
+func TestServiceImportGroupsRowsAndPrices(t *testing.T) {
+	// Arrange: BOM と前後の空白があってもよい。行は連続していなくてもよい。
+	ctx := context.Background()
+	svc, store := newSeededService()
+	store.seedCustomerPrice("cust-1", "prod-10", 900)
+	csv := "\ufeff customer_code , ordered_on , requested_ship_on , product_code , quantity \n" +
+		"C001,2027-01-05,2027-01-10,P010,2\n" +
+		"C001,2027-01-06,,P008,3\n" +
+		"C001,2027-01-05,2027-01-10,P008,1\n"
+
+	// Act
+	res, err := svc.Import(ctx, salesActor(), strings.NewReader(csv))
+
+	// Assert: 同じ (customer_code, ordered_on, requested_ship_on) の行を最初に現れた順にまとめる。
+	if err != nil {
+		t.Fatalf("取り込めない: %v", err)
+	}
+	if res.Imported != 2 || len(res.Errors) != 0 || res.Errors == nil {
+		t.Fatalf("2 件取り込まれ、誤りは空のはず: %+v", res)
+	}
+	if len(store.lastCreateMany) != 2 {
+		t.Fatalf("CreateMany に 2 件渡るはず: got %d", len(store.lastCreateMany))
+	}
+	first := store.lastCreateMany[0]
+	if first.CustomerID != "cust-1" || first.CustomerCode != "C001" || first.CustomerName != "取引先 1" {
+		t.Fatalf("1 件目の取引先が違う: %+v", first)
+	}
+	if first.OrderedOn != "2027-01-05" || first.RequestedShipOn == nil || *first.RequestedShipOn != "2027-01-10" {
+		t.Fatalf("1 件目の日付が違う: %+v", first)
+	}
+	if first.Status != StatusDraft {
+		t.Fatalf("取り込んだ受注は draft のはず: got %q", first.Status)
+	}
+	if len(first.Lines) != 2 {
+		t.Fatalf("1 件目の明細が 2 件のはず: got %+v", first.Lines)
+	}
+	l0, l1 := first.Lines[0], first.Lines[1]
+	if l0.LineNo != 1 || l0.ProductID != "prod-10" || l0.ProductCode != "P010" || l0.Quantity != 2 ||
+		l0.UnitPrice != 900 || l0.TaxRate != 10 || l0.Amount != 1800 || l0.BackorderedQuantity != 2 {
+		t.Fatalf("1 件目の 1 行目が違う: %+v", l0)
+	}
+	if l1.LineNo != 2 || l1.ProductID != "prod-08" || l1.ProductCode != "P008" || l1.Quantity != 1 ||
+		l1.UnitPrice != 500 || l1.TaxRate != 8 || l1.Amount != 500 {
+		t.Fatalf("1 件目の 2 行目が違う: %+v", l1)
+	}
+	// 10%: 1800 → 180、8%: 500 → 40。
+	if first.Subtotal != 2300 || first.Tax != 220 || first.Total != 2520 {
+		t.Fatalf("1 件目の金額が違う: subtotal=%d tax=%d total=%d", first.Subtotal, first.Tax, first.Total)
+	}
+	second := store.lastCreateMany[1]
+	if second.OrderedOn != "2027-01-06" || second.RequestedShipOn != nil {
+		t.Fatalf("2 件目の日付が違う: %+v", second)
+	}
+	if len(second.Lines) != 1 || second.Lines[0].ProductID != "prod-08" || second.Lines[0].Quantity != 3 ||
+		second.Lines[0].UnitPrice != 500 || second.Lines[0].Amount != 1500 {
+		t.Fatalf("2 件目の明細が違う: %+v", second.Lines)
+	}
+	// 8%: 1500 → 120。
+	if second.Subtotal != 1500 || second.Tax != 120 || second.Total != 1620 {
+		t.Fatalf("2 件目の金額が違う: subtotal=%d tax=%d total=%d", second.Subtotal, second.Tax, second.Total)
+	}
+	if store.createManyActor != "actor-sales" {
+		t.Fatalf("操作者が Store に渡るはず: got %q", store.createManyActor)
+	}
+}
+
+func TestServiceImportPropagatesCreateError(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	svc, store := newSeededService()
+	store.createManyErr = fmt.Errorf("締め済みの期間の受注は変更できない: %w", platform.ErrInvalidTransition)
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\nC001,2027-01-05,,P010,1\n"
+
+	// Act
+	res, err := svc.Import(ctx, salesActor(), strings.NewReader(csv))
+
+	// Assert: 締め済み期間などの登録時のエラーはそのまま返す。
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("ErrInvalidTransition が返るはず: got %v", err)
+	}
+	if res.Imported != 0 {
+		t.Fatalf("失敗したら Imported は 0 のはず: got %d", res.Imported)
 	}
 }

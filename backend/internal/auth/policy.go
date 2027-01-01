@@ -16,7 +16,7 @@ type rule struct {
 }
 
 // rules は、ルートごとに許可するロールの表。ここにないルートは 403 にする(デフォルト拒否)。
-// 自分とユーザー、監査ログのルートに加え、段階 1 のマスタ・在庫・受注・出荷のルートを登録する。
+// 自分とユーザー、監査ログのルートに加え、段階 1 のマスタ・在庫・受注・出荷、段階 2 の締め・請求・ダッシュボードのルートを登録する。
 var rules = []rule{
 	{http.MethodGet, "/api/v1/me", allRoles},
 	{http.MethodGet, "/api/v1/users", adminOnly},
@@ -57,6 +57,7 @@ var rules = []rule{
 	{http.MethodPatch, "/api/v1/sales-orders/{id}", adminAndSales},
 	{http.MethodPost, "/api/v1/sales-orders/{id}/confirm", adminAndSales},
 	{http.MethodPost, "/api/v1/sales-orders/{id}/cancel", adminAndSales},
+	{http.MethodPost, "/api/v1/sales-orders/import", adminAndSales},
 
 	// 出荷
 	{http.MethodGet, "/api/v1/shipments", adminAndWarehouse},
@@ -64,6 +65,18 @@ var rules = []rule{
 	{http.MethodGet, "/api/v1/shipments/{id}", adminAndWarehouse},
 	{http.MethodPatch, "/api/v1/shipments/{id}", adminAndWarehouse},
 	{http.MethodPost, "/api/v1/shipments/{id}/ship", adminAndWarehouse},
+
+	// 締めと請求
+	{http.MethodGet, "/api/v1/closings", adminOnly},
+	{http.MethodPost, "/api/v1/closings", adminOnly},
+	{http.MethodGet, "/api/v1/invoices", adminAndSales},
+	// export.csv は /invoices/{id} と同じ 3 セグメントなので、先に引けるよう前に置く。
+	{http.MethodGet, "/api/v1/invoices/export.csv", adminAndSales},
+	{http.MethodGet, "/api/v1/invoices/{id}", adminAndSales},
+	{http.MethodGet, "/api/v1/invoices/{id}/pdf", adminAndSales},
+
+	// その他
+	{http.MethodGet, "/api/v1/dashboard/summary", allRoles},
 }
 
 // ルートごとに使うロールの組み合わせ。

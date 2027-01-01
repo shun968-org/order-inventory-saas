@@ -84,6 +84,7 @@ func TestRoutePermissions(t *testing.T) {
 		{"PATCH /sales-orders/{id} は admin・sales", http.MethodPatch, "/api/v1/sales-orders/abc", []user.Role{user.RoleAdmin, user.RoleSales}},
 		{"POST /sales-orders/{id}/confirm は admin・sales", http.MethodPost, "/api/v1/sales-orders/abc/confirm", []user.Role{user.RoleAdmin, user.RoleSales}},
 		{"POST /sales-orders/{id}/cancel は admin・sales", http.MethodPost, "/api/v1/sales-orders/abc/cancel", []user.Role{user.RoleAdmin, user.RoleSales}},
+		{"POST /sales-orders/import は admin・sales", http.MethodPost, "/api/v1/sales-orders/import", []user.Role{user.RoleAdmin, user.RoleSales}},
 
 		// 出荷
 		{"GET /shipments は admin・warehouse", http.MethodGet, "/api/v1/shipments", []user.Role{user.RoleAdmin, user.RoleWarehouse}},
@@ -91,6 +92,17 @@ func TestRoutePermissions(t *testing.T) {
 		{"GET /shipments/{id} は admin・warehouse", http.MethodGet, "/api/v1/shipments/abc", []user.Role{user.RoleAdmin, user.RoleWarehouse}},
 		{"PATCH /shipments/{id} は admin・warehouse", http.MethodPatch, "/api/v1/shipments/abc", []user.Role{user.RoleAdmin, user.RoleWarehouse}},
 		{"POST /shipments/{id}/ship は admin・warehouse", http.MethodPost, "/api/v1/shipments/abc/ship", []user.Role{user.RoleAdmin, user.RoleWarehouse}},
+
+		// 締めと請求
+		{"GET /closings は admin だけ", http.MethodGet, "/api/v1/closings", []user.Role{user.RoleAdmin}},
+		{"POST /closings は admin だけ", http.MethodPost, "/api/v1/closings", []user.Role{user.RoleAdmin}},
+		{"GET /invoices は admin・sales", http.MethodGet, "/api/v1/invoices", []user.Role{user.RoleAdmin, user.RoleSales}},
+		{"GET /invoices/export.csv は admin・sales", http.MethodGet, "/api/v1/invoices/export.csv", []user.Role{user.RoleAdmin, user.RoleSales}},
+		{"GET /invoices/{id} は admin・sales", http.MethodGet, "/api/v1/invoices/abc", []user.Role{user.RoleAdmin, user.RoleSales}},
+		{"GET /invoices/{id}/pdf は admin・sales", http.MethodGet, "/api/v1/invoices/abc/pdf", []user.Role{user.RoleAdmin, user.RoleSales}},
+
+		// その他
+		{"GET /dashboard/summary は全員", http.MethodGet, "/api/v1/dashboard/summary", allRoles},
 	}
 
 	for _, tc := range cases {
@@ -139,9 +151,12 @@ func TestUnknownRoutesAreDenied(t *testing.T) {
 		{"DELETE /stock-adjustments/{id} は表にない", http.MethodDelete, "/api/v1/stock-adjustments/abc"},
 		{"DELETE /sales-orders/{id} は表にない", http.MethodDelete, "/api/v1/sales-orders/abc"},
 		{"GET /sales-orders/{id}/confirm は表にない", http.MethodGet, "/api/v1/sales-orders/abc/confirm"},
-		{"POST /sales-orders/import は表にない", http.MethodPost, "/api/v1/sales-orders/import"},
 		{"DELETE /shipments/{id} は表にない", http.MethodDelete, "/api/v1/shipments/abc"},
 		{"GET /shipments/{id}/ship は表にない", http.MethodGet, "/api/v1/shipments/abc/ship"},
+		{"DELETE /closings は表にない", http.MethodDelete, "/api/v1/closings"},
+		{"POST /invoices は表にない", http.MethodPost, "/api/v1/invoices"},
+		{"PATCH /invoices/{id} は表にない", http.MethodPatch, "/api/v1/invoices/abc"},
+		{"POST /dashboard/summary は表にない", http.MethodPost, "/api/v1/dashboard/summary"},
 	}
 
 	for _, tc := range cases {

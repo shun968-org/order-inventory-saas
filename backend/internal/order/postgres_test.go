@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -934,5 +935,362 @@ func TestPostgresInvalidUUIDHandling(t *testing.T) {
 	// Act & Assert: カーソルが UUID でないときは ErrInvalidCursor。
 	if _, _, err := svc.List(ctx, actor, ListFilter{Cursor: "abc"}); !errors.Is(err, platform.ErrInvalidCursor) {
 		t.Fatalf("UUID でないカーソルは ErrInvalidCursor のはず: got %v", err)
+	}
+}
+
+func setTestCustomerCreditLimit(t *testing.T, db *platform.DB, tenantID, customerID string, limit int64) {
+	t.Helper()
+	if _, err := db.Pool().Exec(context.Background(),
+		`UPDATE customers SET credit_limit = $3 WHERE tenant_id = $1 AND id = $2`, tenantID, customerID, limit,
+	); err != nil {
+		t.Fatalf("取引先の与信限度額を変えられない: %v", err)
+	}
+}
+
+// createTestClosing はテスト用の締めを 1 件登録し、その ID を返す。
+func createTestClosing(t *testing.T, db *platform.DB, tenantID, start, end, status, executedBy string) string {
+	t.Helper()
+	id := uuid.NewString()
+	now := time.Now().UTC()
+	if _, err := db.Pool().Exec(context.Background(),
+		`INSERT INTO closings (id, tenant_id, period_start, period_end, status, executed_by, executed_at, created_at)
+		 VALUES ($1, $2, $3::date, $4::date, $5, $6, $7, $7)`,
+		id, tenantID, start, end, status, executedBy, now,
+	); err != nil {
+		t.Fatalf("テスト用の締めを作成できない: %v", err)
+	}
+	return id
+}
+
+// insertTestInvoice はテスト用の請求を 1 件登録する。税は 0、税抜は total と同じにする。
+func insertTestInvoice(t *testing.T, db *platform.DB, tenantID, customerID, closingID, invoiceNo string, total int64, status string) string {
+	t.Helper()
+	id := uuid.NewString()
+	now := time.Now().UTC()
+	if _, err := db.Pool().Exec(context.Background(),
+		`INSERT INTO invoices (id, tenant_id, invoice_no, customer_id, closing_id, period_start, period_end,
+		   subtotal, tax, total, status, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, '2027-01-01', '2027-01-31', $6, 0, $6, $7, $8, $8)`,
+		id, tenantID, invoiceNo, customerID, closingID, total, status, now,
+	); err != nil {
+		t.Fatalf("テスト用の請求を作成できない: %v", err)
+	}
+	return id
+}
+
+func TestPostgresConfirmCreditLimit(t *testing.T) {
+	// Arrange: 限度額 1000。未回収残高は issued の 500 だけ(paid 700 と他テナントの 5000 は含めない)。
+	ctx := context.Background()
+	db, _, svc := setupPGTest(t)
+	tenantID := uuid.NewString()
+	otherTenant := uuid.NewString()
+	createTestTenant(t, db, tenantID, "テスト商事")
+	createTestTenant(t, db, otherTenant, "別テナント")
+	actorUserID := createTestActor(t, db, tenantID, "actor@example.com")
+	actor := orderActor(tenantID, actorUserID)
+	otherActorUserID := createTestActor(t, db, otherTenant, "other@example.com")
+	customerID := createTestCustomer(t, db, tenantID, "C001", "取引先 1", "active")
+	setTestCustomerCreditLimit(t, db, tenantID, customerID, 1000)
+	productID := createTestProduct(t, db, tenantID, "P001", "商品 1", "個", 600, 10, "active")
+	wh := createTestWarehouse(t, db, tenantID, "WH-A", "倉庫 A", "active")
+	stockID := setTestStock(t, db, tenantID, wh, productID, 10)
+	closingID := createTestClosing(t, db, tenantID, "2027-01-01", "2027-01-31", "closed", actorUserID)
+	insertTestInvoice(t, db, tenantID, customerID, closingID, "INV-202701-0001", 500, "issued")
+	insertTestInvoice(t, db, tenantID, customerID, closingID, "INV-202701-0002", 700, "paid")
+	otherCustomer := createTestCustomer(t, db, otherTenant, "C001", "別の取引先", "active")
+	otherClosing := createTestClosing(t, db, otherTenant, "2027-01-01", "2027-01-31", "closed", otherActorUserID)
+	insertTestInvoice(t, db, otherTenant, otherCustomer, otherClosing, "INV-202701-0001", 5000, "issued")
+
+	order := createDraftOrder(t, svc, actor, customerID, "2027-02-05", LineInput{ProductID: productID, Quantity: 1})
+
+	// Act: 税込 660 の受注。500 + 660 = 1160 > 1000 なので確認できない。
+	_, err := svc.Confirm(ctx, actor, order.ID)
+
+	// Assert: 限度額・残高・今回の金額つきのエラーが返り、状態も引当も監査ログも変わらない。
+	var ce *CreditLimitExceededError
+	if !errors.As(err, &ce) {
+		t.Fatalf("CreditLimitExceededError が返るはず: got %v", err)
+	}
+	if !errors.Is(err, platform.ErrCreditLimitExceeded) {
+		t.Fatalf("platform.ErrCreditLimitExceeded で判定できるはず: got %v", err)
+	}
+	if ce.Limit != 1000 || ce.Current != 500 || ce.Requested != 660 {
+		t.Fatalf("与信の詳細が違う: %+v", ce)
+	}
+	got, err := svc.Get(ctx, actor, order.ID)
+	if err != nil {
+		t.Fatalf("受注を取得できない: %v", err)
+	}
+	if got.Status != StatusDraft {
+		t.Fatalf("与信超過の受注は draft のままのはず: got %q", got.Status)
+	}
+	if len(got.Allocations) != 0 || got.Lines[0].AllocatedQuantity != 0 {
+		t.Fatalf("与信超過なら引当てないはず: %+v", got)
+	}
+	if stockAllocated(t, db, stockID) != 0 {
+		t.Fatalf("在庫の引当済は 0 のままのはず: got %d", stockAllocated(t, db, stockID))
+	}
+	var confirmedAudits int
+	if err := db.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND entity_id = $2 AND action = 'order.confirmed'`,
+		tenantID, order.ID,
+	).Scan(&confirmedAudits); err != nil {
+		t.Fatalf("監査ログを数えられない: %v", err)
+	}
+	if confirmedAudits != 0 {
+		t.Fatalf("与信超過なら監査ログも残さないはず: got %d", confirmedAudits)
+	}
+
+	// Act & Assert: 限度額を 1160 にすると、ちょうど限度額なので確認できる。
+	setTestCustomerCreditLimit(t, db, tenantID, customerID, 1160)
+	confirmed, err := svc.Confirm(ctx, actor, order.ID)
+	if err != nil {
+		t.Fatalf("ちょうど限度額の受注は確認できるはず: %v", err)
+	}
+	if confirmed.Status != StatusConfirmed || confirmed.Lines[0].AllocatedQuantity != 1 {
+		t.Fatalf("確認され引当てられるはず: %+v", confirmed)
+	}
+	if stockAllocated(t, db, stockID) != 1 {
+		t.Fatalf("在庫の引当済は 1 のはず: got %d", stockAllocated(t, db, stockID))
+	}
+
+	// Act & Assert: 限度額を 1150 に下げると、残高 500 + 660 > 1150 なので確認できない。
+	setTestCustomerCreditLimit(t, db, tenantID, customerID, 1150)
+	order2 := createDraftOrder(t, svc, actor, customerID, "2027-02-06", LineInput{ProductID: productID, Quantity: 1})
+	_, err = svc.Confirm(ctx, actor, order2.ID)
+	if !errors.As(err, &ce) || ce.Limit != 1150 || ce.Current != 500 || ce.Requested != 660 {
+		t.Fatalf("2 件目も与信超過のはず: got %v", err)
+	}
+}
+
+func TestPostgresClosedPeriodProtection(t *testing.T) {
+	// Arrange: 1 月を closed、3 月を open で締めを作る。1 月の受注は締める前に作っておく。
+	ctx := context.Background()
+	db, _, svc := setupPGTest(t)
+	tenantID := uuid.NewString()
+	createTestTenant(t, db, tenantID, "テスト商事")
+	actorUserID := createTestActor(t, db, tenantID, "actor@example.com")
+	actor := orderActor(tenantID, actorUserID)
+	customerID := createTestCustomer(t, db, tenantID, "C001", "取引先 1", "active")
+	productID := createTestProduct(t, db, tenantID, "P001", "商品 1", "個", 100, 10, "active")
+	wh := createTestWarehouse(t, db, tenantID, "WH-A", "倉庫 A", "active")
+	stockID := setTestStock(t, db, tenantID, wh, productID, 100)
+	line := LineInput{ProductID: productID, Quantity: 1}
+	janOrder := createDraftOrder(t, svc, actor, customerID, "2027-01-05", line)
+	febDraft := createDraftOrder(t, svc, actor, customerID, "2027-02-05", line)
+	createTestClosing(t, db, tenantID, "2027-01-01", "2027-01-31", "closed", actorUserID)
+	createTestClosing(t, db, tenantID, "2027-03-01", "2027-03-31", "open", actorUserID)
+
+	// Act & Assert: 締め済みの 1 月の受注は作成できない。
+	_, err := svc.Create(ctx, actor, CreateInput{CustomerID: customerID, OrderedOn: "2027-01-15", Lines: []LineInput{line}})
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の作成は ErrInvalidTransition のはず: got %v", err)
+	}
+
+	// Act & Assert: 期間外(2 月)と open の締めしかない 3 月は作成できる。
+	febOrder := createDraftOrder(t, svc, actor, customerID, "2027-02-06", line)
+	marOrder := createDraftOrder(t, svc, actor, customerID, "2027-03-05", line)
+	if febOrder.ID == "" || marOrder.ID == "" {
+		t.Fatal("期間外の受注は作成できるはず")
+	}
+
+	// Act & Assert: 変更後の日付が締め済みなら更新できない(現在の日付は 2 月)。
+	_, err = svc.Update(ctx, actor, febDraft.ID, UpdateInput{CustomerID: customerID, OrderedOn: "2027-01-10", Lines: []LineInput{line}})
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間へ移す更新は ErrInvalidTransition のはず: got %v", err)
+	}
+	// Act & Assert: 現在の日付が締め済みなら、期間外へ移す更新もできない。
+	_, err = svc.Update(ctx, actor, janOrder.ID, UpdateInput{CustomerID: customerID, OrderedOn: "2027-02-10", Lines: []LineInput{line}})
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の受注の更新は ErrInvalidTransition のはず: got %v", err)
+	}
+
+	// Act & Assert: 締め済み期間の受注は確認も取消もできない。
+	if _, err := svc.Confirm(ctx, actor, janOrder.ID); !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の確認は ErrInvalidTransition のはず: got %v", err)
+	}
+	if _, err := svc.Cancel(ctx, actor, janOrder.ID); !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の取消は ErrInvalidTransition のはず: got %v", err)
+	}
+	got, err := svc.Get(ctx, actor, janOrder.ID)
+	if err != nil {
+		t.Fatalf("受注を取得できない: %v", err)
+	}
+	if got.Status != StatusDraft || len(got.Allocations) != 0 {
+		t.Fatalf("締め済み期間の受注は draft のままのはず: %+v", got)
+	}
+	if stockAllocated(t, db, stockID) != 0 {
+		t.Fatalf("引当てないはず: got %d", stockAllocated(t, db, stockID))
+	}
+
+	// Act & Assert: 期間外の受注は確認も取消もできる。
+	if _, err := svc.Confirm(ctx, actor, febOrder.ID); err != nil {
+		t.Fatalf("期間外の確認はできるはず: %v", err)
+	}
+	if _, err := svc.Cancel(ctx, actor, febOrder.ID); err != nil {
+		t.Fatalf("期間外の取消はできるはず: %v", err)
+	}
+}
+
+func TestPostgresImportCSV(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	db, _, svc := setupPGTest(t)
+	tenantID := uuid.NewString()
+	createTestTenant(t, db, tenantID, "テスト商事")
+	actorUserID := createTestActor(t, db, tenantID, "actor@example.com")
+	actor := orderActor(tenantID, actorUserID)
+	customerID := createTestCustomer(t, db, tenantID, "C001", "取引先 1", "active")
+	createTestCustomer(t, db, tenantID, "C002", "無効な取引先", "disabled")
+	p10 := createTestProduct(t, db, tenantID, "P010", "商品 10", "個", 1000, 10, "active")
+	p08 := createTestProduct(t, db, tenantID, "P008", "商品 8", "箱", 500, 8, "active")
+	setTestCustomerPrice(t, db, tenantID, customerID, p10, 900)
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\n" +
+		"C001,2027-01-05,2027-01-10,P010,2\n" +
+		"C001,2027-01-05,2027-01-10,P008,3\n" +
+		"C001,2027-01-06,,P010,1\n"
+
+	// Act
+	res, err := svc.Import(ctx, actor, strings.NewReader(csv))
+
+	// Assert: 2 件の受注が下書きとして作られ、採番・単価・税が正しい。
+	if err != nil {
+		t.Fatalf("取り込めない: %v", err)
+	}
+	if res.Imported != 2 || len(res.Errors) != 0 {
+		t.Fatalf("2 件取り込まれ、誤りは空のはず: %+v", res)
+	}
+	type orderRow struct {
+		id        string
+		orderNo   string
+		status    string
+		orderedOn string
+		shipOn    *string
+		subtotal  int64
+		tax       int64
+		total     int64
+	}
+	rows, err := db.Pool().Query(ctx, `SELECT id, order_no, status, to_char(ordered_on, 'YYYY-MM-DD'),
+			to_char(requested_ship_on, 'YYYY-MM-DD'), subtotal, tax, total
+		FROM sales_orders WHERE tenant_id = $1 ORDER BY order_no`, tenantID)
+	if err != nil {
+		t.Fatalf("受注を取得できない: %v", err)
+	}
+	var got []orderRow
+	for rows.Next() {
+		var r orderRow
+		if err := rows.Scan(&r.id, &r.orderNo, &r.status, &r.orderedOn, &r.shipOn, &r.subtotal, &r.tax, &r.total); err != nil {
+			rows.Close()
+			t.Fatalf("受注を読み取れない: %v", err)
+		}
+		got = append(got, r)
+	}
+	rows.Close()
+	if len(got) != 2 {
+		t.Fatalf("受注が 2 件のはず: got %d", len(got))
+	}
+	if got[0].orderNo != "SO-202701-0001" || got[0].status != "draft" || got[0].orderedOn != "2027-01-05" ||
+		got[0].shipOn == nil || *got[0].shipOn != "2027-01-10" ||
+		got[0].subtotal != 3300 || got[0].tax != 300 || got[0].total != 3600 {
+		t.Fatalf("1 件目の受注が違う: %+v", got[0])
+	}
+	if got[1].orderNo != "SO-202701-0002" || got[1].status != "draft" || got[1].orderedOn != "2027-01-06" ||
+		got[1].shipOn != nil || got[1].subtotal != 900 || got[1].tax != 90 || got[1].total != 990 {
+		t.Fatalf("2 件目の受注が違う: %+v", got[1])
+	}
+	first, err := svc.Get(ctx, actor, got[0].id)
+	if err != nil {
+		t.Fatalf("1 件目の受注を取得できない: %v", err)
+	}
+	if len(first.Lines) != 2 ||
+		first.Lines[0].ProductID != p10 || first.Lines[0].Quantity != 2 || first.Lines[0].UnitPrice != 900 || first.Lines[0].Amount != 1800 ||
+		first.Lines[1].ProductID != p08 || first.Lines[1].Quantity != 3 || first.Lines[1].UnitPrice != 500 || first.Lines[1].Amount != 1500 {
+		t.Fatalf("1 件目の明細が違う: %+v", first.Lines)
+	}
+	second, err := svc.Get(ctx, actor, got[1].id)
+	if err != nil {
+		t.Fatalf("2 件目の受注を取得できない: %v", err)
+	}
+	if len(second.Lines) != 1 || second.Lines[0].ProductID != p10 || second.Lines[0].UnitPrice != 900 || second.Lines[0].Amount != 900 {
+		t.Fatalf("2 件目の明細が違う: %+v", second.Lines)
+	}
+
+	// Assert: 監査ログ order.created が受注ごとに 1 件残る。
+	for _, id := range []string{got[0].id, got[1].id} {
+		var count int
+		if err := db.Pool().QueryRow(ctx,
+			`SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND entity_type = 'sales_order' AND entity_id = $2 AND action = 'order.created'`,
+			tenantID, id,
+		).Scan(&count); err != nil {
+			t.Fatalf("監査ログを数えられない: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("order.created が 1 件のはず: got %d", count)
+		}
+	}
+
+	// Act: 1 行でも誤りがあれば何も登録しない。
+	badCSV := "customer_code,ordered_on,requested_ship_on,product_code,quantity\n" +
+		"C001,2027-01-07,,P010,1\n" +
+		"C001,2027-01-07,,P404,1\n"
+	badRes, err := svc.Import(ctx, actor, strings.NewReader(badCSV))
+
+	// Assert
+	if err != nil {
+		t.Fatalf("誤りは ImportResult で返すはず: %v", err)
+	}
+	if badRes.Imported != 0 || len(badRes.Errors) != 1 || badRes.Errors[0] != (ImportError{Row: 3, Field: "product_code", Reason: "not_found"}) {
+		t.Fatalf("誤りの結果が違う: %+v", badRes)
+	}
+	var orderCount, auditCount int
+	if err := db.Pool().QueryRow(ctx, `SELECT count(*) FROM sales_orders WHERE tenant_id = $1`, tenantID).Scan(&orderCount); err != nil {
+		t.Fatalf("受注を数えられない: %v", err)
+	}
+	if err := db.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'order.created'`, tenantID,
+	).Scan(&auditCount); err != nil {
+		t.Fatalf("監査ログを数えられない: %v", err)
+	}
+	if orderCount != 2 || auditCount != 2 {
+		t.Fatalf("誤りがあれば何も増えないはず: orders=%d audits=%d", orderCount, auditCount)
+	}
+}
+
+func TestPostgresImportClosedPeriodRollsBackAll(t *testing.T) {
+	// Arrange: 1 月を締め済みにし、2 月と 1 月の受注が混ざった CSV を取り込む。
+	ctx := context.Background()
+	db, _, svc := setupPGTest(t)
+	tenantID := uuid.NewString()
+	createTestTenant(t, db, tenantID, "テスト商事")
+	actorUserID := createTestActor(t, db, tenantID, "actor@example.com")
+	actor := orderActor(tenantID, actorUserID)
+	createTestCustomer(t, db, tenantID, "C001", "取引先 1", "active")
+	createTestProduct(t, db, tenantID, "P010", "商品 10", "個", 1000, 10, "active")
+	createTestClosing(t, db, tenantID, "2027-01-01", "2027-01-31", "closed", actorUserID)
+	csv := "customer_code,ordered_on,requested_ship_on,product_code,quantity\n" +
+		"C001,2027-02-05,,P010,1\n" +
+		"C001,2027-01-05,,P010,1\n"
+
+	// Act
+	res, err := svc.Import(ctx, actor, strings.NewReader(csv))
+
+	// Assert: 締め済み期間の受注があるので全体を失敗させ、2 月の受注も残さない。
+	if !errors.Is(err, platform.ErrInvalidTransition) {
+		t.Fatalf("締め済み期間の取り込みは ErrInvalidTransition のはず: got %v", err)
+	}
+	if res.Imported != 0 {
+		t.Fatalf("失敗したら Imported は 0 のはず: got %d", res.Imported)
+	}
+	var orderCount, auditCount int
+	if err := db.Pool().QueryRow(ctx, `SELECT count(*) FROM sales_orders WHERE tenant_id = $1`, tenantID).Scan(&orderCount); err != nil {
+		t.Fatalf("受注を数えられない: %v", err)
+	}
+	if err := db.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM audit_logs WHERE tenant_id = $1 AND action = 'order.created'`, tenantID,
+	).Scan(&auditCount); err != nil {
+		t.Fatalf("監査ログを数えられない: %v", err)
+	}
+	if orderCount != 0 || auditCount != 0 {
+		t.Fatalf("全体がロールバックされるはず: orders=%d audits=%d", orderCount, auditCount)
 	}
 }
