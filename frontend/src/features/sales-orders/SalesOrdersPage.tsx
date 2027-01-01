@@ -127,6 +127,8 @@ function SalesOrderList() {
       </div>
       <p className="lead">
         <Link to="/sales-orders/new">受注を新規作成</Link>
+        {' / '}
+        <Link to="/sales-orders/import">CSV 取り込み</Link>
       </p>
 
       <div className="filter-panel invite-section">

@@ -3,7 +3,11 @@ import { BrowserRouter, Link, Route, Routes } from 'react-router';
 import { ErrorNotice } from './components/ErrorNotice';
 import { Header } from './components/Header';
 import { RequireRoles } from './components/RequireRoles';
+import { AuditLogsPage } from './features/audit-logs/AuditLogsPage';
 import { useMe } from './features/auth/useMe';
+import { ClosingsPage } from './features/billing/ClosingsPage';
+import { InvoiceDetailPage } from './features/billing/InvoiceDetailPage';
+import { InvoicesPage } from './features/billing/InvoicesPage';
 import { CustomerDetailPage } from './features/customers/CustomerDetailPage';
 import { CustomersPage } from './features/customers/CustomersPage';
 import { DashboardPage } from './features/dashboard/DashboardPage';
@@ -13,6 +17,7 @@ import { StockDetailPage } from './features/inventory/StockDetailPage';
 import { StocksPage } from './features/inventory/StocksPage';
 import { ProductsPage } from './features/products/ProductsPage';
 import { SalesOrderDetailPage } from './features/sales-orders/SalesOrderDetailPage';
+import { SalesOrderImportPage } from './features/sales-orders/SalesOrderImportPage';
 import { SalesOrderNewPage } from './features/sales-orders/SalesOrderNewPage';
 import { SalesOrdersPage } from './features/sales-orders/SalesOrdersPage';
 import { ShipmentDetailPage } from './features/shipments/ShipmentDetailPage';
@@ -199,6 +204,14 @@ export function App() {
             }
           />
           <Route
+            path="/sales-orders/import"
+            element={
+              <RequireRoles role={me.role} allow={[...SALES]}>
+                <SalesOrderImportPage me={me} />
+              </RequireRoles>
+            }
+          />
+          <Route
             path="/sales-orders/:id"
             element={
               <RequireRoles role={me.role} allow={[...SALES]}>
@@ -219,6 +232,38 @@ export function App() {
             element={
               <RequireRoles role={me.role} allow={[...WAREHOUSE]}>
                 <ShipmentDetailPage me={me} />
+              </RequireRoles>
+            }
+          />
+          <Route
+            path="/invoices"
+            element={
+              <RequireRoles role={me.role} allow={[...SALES]}>
+                <InvoicesPage me={me} />
+              </RequireRoles>
+            }
+          />
+          <Route
+            path="/invoices/:id"
+            element={
+              <RequireRoles role={me.role} allow={[...SALES]}>
+                <InvoiceDetailPage me={me} />
+              </RequireRoles>
+            }
+          />
+          <Route
+            path="/closings"
+            element={
+              <RequireRoles role={me.role} allow={['admin']}>
+                <ClosingsPage me={me} />
+              </RequireRoles>
+            }
+          />
+          <Route
+            path="/audit-logs"
+            element={
+              <RequireRoles role={me.role} allow={['admin']}>
+                <AuditLogsPage me={me} />
               </RequireRoles>
             }
           />

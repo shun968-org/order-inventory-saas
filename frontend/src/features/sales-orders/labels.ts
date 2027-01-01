@@ -38,3 +38,18 @@ export const SALES_ORDER_FIELD_LABELS: Record<string, string> = {
   quantity: '数量',
   unit_price: '単価',
 };
+
+// 発注 CSV 取り込みの誤りで使う field の日本語名。
+export const IMPORT_FIELD_LABELS: Record<string, string> = {
+  file: 'ファイル',
+  customer_code: '取引先コード',
+  ordered_on: '受注日',
+  requested_ship_on: '出荷希望日',
+  product_code: '商品コード',
+  quantity: '数量',
+};
+
+// CSV 取り込みの field 名を日本語に直す。受注の項目名の対応表にも無ければ field をそのまま返す。
+export function importFieldLabel(field: string): string {
+  return IMPORT_FIELD_LABELS[field] ?? SALES_ORDER_FIELD_LABELS[field] ?? field;
+}

@@ -105,6 +105,10 @@ describe('SalesOrdersPage', () => {
       'href',
       '/sales-orders/new',
     );
+    expect(screen.getByRole('link', { name: 'CSV 取り込み' })).toHaveAttribute(
+      'href',
+      '/sales-orders/import',
+    );
   });
 
   it('URL のクエリを絞り込みの初期値に使い、その条件で API を呼ぶ', async () => {

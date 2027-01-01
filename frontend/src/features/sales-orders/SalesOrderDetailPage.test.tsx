@@ -213,6 +213,55 @@ describe('SalesOrderDetailPage', () => {
     expect(alert).toHaveTextContent('status: この状態からは変更できません');
   });
 
+  it('確認で 422 credit_limit_exceeded が返ったら限度額・未回収残高・今回の金額を出し、下書きのまま再試行できる', async () => {
+    // Arrange
+    const user = userEvent.setup();
+    let confirmCalls = 0;
+    server.use(
+      http.get('/api/v1/sales-orders/so-1', () => HttpResponse.json(BASE_ORDER)),
+      http.get('/api/v1/customers', () => HttpResponse.json(CUSTOMERS)),
+      http.get('/api/v1/products', () => HttpResponse.json(PRODUCTS)),
+      http.post('/api/v1/sales-orders/so-1/confirm', () => {
+        confirmCalls += 1;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'credit_limit_exceeded',
+              message: '与信限度額を超えるため確認できません',
+              details: [
+                {
+                  field: 'total',
+                  reason: 'credit_limit',
+                  limit: 1000000,
+                  current: 900000,
+                  requested: 250000,
+                },
+              ],
+            },
+          },
+          { status: 422 },
+        );
+      }),
+    );
+    renderPage();
+    const confirmButton = await screen.findByRole('button', { name: '確認する' });
+    await screen.findByLabelText('明細 1 の商品');
+
+    // Act
+    await user.click(confirmButton);
+
+    // Assert
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('与信限度額を超えるため確認できません');
+    expect(alert).toHaveTextContent('与信限度額 ¥1,000,000');
+    expect(alert).toHaveTextContent('未回収残高 ¥900,000');
+    expect(alert).toHaveTextContent('今回の受注 ¥250,000');
+    expect(confirmCalls).toBe(1);
+    // 受注は下書きのままで、確認ボタンを再試行できる。
+    expect(screen.getAllByText('下書き').length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: '確認する' })).toBeEnabled();
+  });
+
   it('取消は確認ダイアログを挟み、やめるで何も送らず、取り消すで POST して取消になる', async () => {
     // Arrange
     const user = userEvent.setup();

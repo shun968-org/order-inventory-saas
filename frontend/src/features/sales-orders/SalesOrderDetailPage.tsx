@@ -19,6 +19,25 @@ import {
 } from './labels';
 import { SalesOrderForm } from './SalesOrderForm';
 
+// 与信超過エラーの details から限度額・未回収残高・今回の金額を取り出す。
+// 該当する details が無いエラーは null を返し、通常のエラー表示にする。
+function findCreditLimit(
+  error: ErrorState | null,
+): { limit: number; current: number; requested: number } | null {
+  if (!error || error.code !== 'credit_limit_exceeded') return null;
+  for (const detail of error.details) {
+    const { limit, current, requested } = detail;
+    if (
+      typeof limit === 'number' &&
+      typeof current === 'number' &&
+      typeof requested === 'number'
+    ) {
+      return { limit, current, requested };
+    }
+  }
+  return null;
+}
+
 // 受注詳細。基本情報、明細、引当の内訳、出荷の一覧、状態に応じた操作を出す。
 export function SalesOrderDetailPage({ me }: { me: Me }) {
   const { id } = useParams<{ id: string }>();
@@ -155,6 +174,7 @@ export function SalesOrderDetailPage({ me }: { me: Me }) {
   }
 
   const productNames = new Map(order.lines.map((line) => [line.product_id, line.product_name]));
+  const creditLimit = findCreditLimit(actionError);
 
   return (
     <section>
@@ -175,7 +195,18 @@ export function SalesOrderDetailPage({ me }: { me: Me }) {
       )}
       {actionError && (
         <div className="error-block">
-          <ErrorNotice error={actionError} fieldLabels={SALES_ORDER_FIELD_LABELS} />
+          {creditLimit ? (
+            <div role="alert" className="error">
+              <p className="error-message">{actionError.message}</p>
+              <ul className="error-details">
+                <li>与信限度額 {formatYen(creditLimit.limit)}</li>
+                <li>未回収残高 {formatYen(creditLimit.current)}</li>
+                <li>今回の受注 {formatYen(creditLimit.requested)}</li>
+              </ul>
+            </div>
+          ) : (
+            <ErrorNotice error={actionError} fieldLabels={SALES_ORDER_FIELD_LABELS} />
+          )}
         </div>
       )}
 

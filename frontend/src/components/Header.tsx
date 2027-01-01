@@ -17,6 +17,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'ダッシュボード', roles: ['admin', 'sales', 'warehouse'], end: true },
   { to: '/sales-orders', label: '受注', roles: ['admin', 'sales'] },
   { to: '/shipments', label: '出荷', roles: ['admin', 'warehouse'] },
+  { to: '/invoices', label: '請求', roles: ['admin', 'sales'] },
+  { to: '/closings', label: '月次締め', roles: ['admin'] },
   { to: '/stocks', label: '在庫', roles: ['admin', 'sales', 'warehouse'] },
   { to: '/goods-receipts', label: '入荷', roles: ['admin', 'sales', 'warehouse'] },
   { to: '/stock-adjustments', label: '棚卸調整', roles: ['admin', 'sales', 'warehouse'] },
@@ -24,6 +26,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/products', label: '商品', roles: ['admin', 'sales', 'warehouse'] },
   { to: '/warehouses', label: '倉庫', roles: ['admin', 'sales', 'warehouse'] },
   { to: '/users', label: 'ユーザー管理', roles: ['admin'] },
+  { to: '/audit-logs', label: '監査ログ', roles: ['admin'] },
 ];
 
 // ヘッダー。アプリ名、ログイン中のユーザ情報、ナビゲーションを表示する。

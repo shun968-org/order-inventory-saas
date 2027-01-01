@@ -1,5 +1,12 @@
 // 受注の API 呼び出しと型。
-import { request } from '../../api/client';
+import {
+  ApiError,
+  NetworkError,
+  REQUEST_TIMEOUT_MS,
+  TimeoutError,
+  request,
+  type ErrorDetail,
+} from '../../api/client';
 
 export type SalesOrderStatus =
   | 'draft'
@@ -168,4 +175,99 @@ export function listCustomerOptions(): Promise<OptionList<CustomerOption>> {
 
 export function listProductOptions(): Promise<OptionList<ProductOption>> {
   return request<OptionList<ProductOption>>('/products?limit=100');
+}
+
+// 発注 CSV 取り込みの誤り 1 件。row はヘッダーを 1 行目とした行番号。
+export interface ImportError {
+  row: number;
+  field: string;
+  reason: string;
+}
+
+// 発注 CSV 取り込みの結果。誤りが 1 件でもあれば imported は 0 になる。
+export interface ImportResult {
+  imported: number;
+  errors: ImportError[];
+}
+
+// 取り込み API のエラー応答を ApiError にする。
+// JSON でない応答や壊れた JSON でも投げずに、ステータスに応じた既定のメッセージにする。
+async function readImportError(response: Response): Promise<ApiError> {
+  const fallbackCode = response.status === 401 ? 'unauthenticated' : 'internal';
+  let fallbackMessage: string;
+  switch (response.status) {
+    case 400:
+      fallbackMessage = '入力内容を確認してください';
+      break;
+    case 401:
+      fallbackMessage = 'ログインが必要です';
+      break;
+    case 403:
+      fallbackMessage = 'この操作を行う権限がありません';
+      break;
+    case 404:
+      fallbackMessage = '見つかりません';
+      break;
+    case 422:
+      fallbackMessage = 'この内容では処理できません';
+      break;
+    default:
+      fallbackMessage =
+        response.status >= 500
+          ? 'サーバーでエラーが発生しました'
+          : `エラーが発生しました (HTTP ${response.status})`;
+  }
+  const contentType = response.headers.get('content-type') ?? '';
+  if (contentType.includes('application/json')) {
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    const error =
+      typeof body === 'object' && body !== null && 'error' in body
+        ? (body as { error?: unknown }).error
+        : undefined;
+    if (typeof error === 'object' && error !== null) {
+      const raw = error as { code?: unknown; message?: unknown; details?: unknown };
+      const code = typeof raw.code === 'string' && raw.code ? raw.code : fallbackCode;
+      const message =
+        typeof raw.message === 'string' && raw.message ? raw.message : fallbackMessage;
+      const details = Array.isArray(raw.details)
+        ? raw.details.filter((d): d is ErrorDetail => typeof d === 'object' && d !== null)
+        : [];
+      return new ApiError(response.status, code, message, details);
+    }
+  }
+  return new ApiError(response.status, fallbackCode, fallbackMessage);
+}
+
+// 発注 CSV を取り込む。multipart/form-data でフィールド名 file に CSV を付けて送る。
+// request() は JSON 専用のため、fetch を直接使う。
+export async function importSalesOrders(file: File): Promise<ImportResult> {
+  const form = new FormData();
+  form.append('file', file);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch('/api/v1/sales-orders/import', {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+      body: form,
+      signal: controller.signal,
+    });
+  } catch {
+    if (controller.signal.aborted) {
+      throw new TimeoutError();
+    }
+    throw new NetworkError();
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!response.ok) {
+    throw await readImportError(response);
+  }
+  return (await response.json()) as ImportResult;
 }
