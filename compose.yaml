@@ -44,11 +44,52 @@ services:
       INITIAL_TENANT_NAME: ${INITIAL_TENANT_NAME:-デモテナント}
       # API が待ち受けるポート。
       PORT: ${PORT:-8080}
+      # ローカルは SMTP で Mailpit に送る。受信したメールは http://localhost:8025 で見られる。
+      SMTP_ADDR: mailpit:1025
+      # メールの送信元。
+      MAIL_FROM: ${MAIL_FROM:-noreply@example.link}
       # 時刻は UTC で扱う。
       TZ: UTC
     depends_on:
       db:
         condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  # ローカル専用のメールサーバー(Mailpit)。API や notify が送ったメールを受け取り、
+  # ブラウザ(http://localhost:8025)で確認できるようにする。本番は Amazon SES を使う。
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    environment:
+      # 時刻は UTC で扱う。
+      TZ: UTC
+    ports:
+      # ホスト側のポート。ほかの開発環境とぶつかるときは MAILPIT_UI_PORT / MAILPIT_SMTP_PORT で変える。
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+
+  # メール通知(出荷遅延と与信超過を、そのテナントの有効な管理者にメールする)を 1 回実行するコマンド。
+  # プロファイル tools を付けているので通常の docker compose up では起動しない。
+  # 実行するときは、先に docker compose up しておいてから次を実行する。
+  #   docker compose run --rm notify
+  notify:
+    build: ./backend
+    command: ["/notify"]
+    profiles: ["tools"]
+    environment:
+      # API と同じ DSN で Postgres に直接接続する。
+      DATABASE_DSN: postgres://postgres:postgres@db:5432/order_inventory?sslmode=disable
+      # ローカルは SMTP で Mailpit に送る。受信したメールは http://localhost:8025 で見られる。
+      SMTP_ADDR: mailpit:1025
+      # メールの送信元。
+      MAIL_FROM: ${MAIL_FROM:-noreply@example.link}
+      # 時刻は UTC で扱う。
+      TZ: UTC
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
 
   web:
     build: ./frontend

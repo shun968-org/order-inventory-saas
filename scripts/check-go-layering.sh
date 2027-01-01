@@ -33,10 +33,14 @@ allowed_for() {
     internal/inventory) echo "internal/audit internal/platform" ;;
     internal/order)     echo "internal/audit internal/platform" ;;
     internal/shipping)  echo "internal/audit internal/platform" ;;
+    internal/billing)   echo "internal/audit internal/platform" ;;
+    internal/dashboard) echo "internal/platform" ;;
+    internal/notify)    echo "internal/platform" ;;
     internal/auth)      echo "internal/user" ;;
     internal/bootstrap) echo "internal/audit internal/tenant internal/user" ;;
-    internal/httpapi)   echo "internal/audit internal/auth internal/customer internal/inventory internal/order internal/platform internal/product internal/shipping internal/user" ;;
-    cmd/api)            echo "internal/audit internal/auth internal/bootstrap internal/customer internal/httpapi internal/inventory internal/order internal/platform internal/product internal/shipping internal/tenant internal/user" ;;
+    internal/httpapi)   echo "internal/audit internal/auth internal/billing internal/customer internal/dashboard internal/inventory internal/order internal/platform internal/product internal/shipping internal/user" ;;
+    cmd/api)            echo "internal/audit internal/auth internal/billing internal/bootstrap internal/customer internal/dashboard internal/httpapi internal/inventory internal/order internal/platform internal/product internal/shipping internal/tenant internal/user" ;;
+    cmd/notify)         echo "internal/notify internal/platform" ;;
     *)                  echo "__unknown__" ;;
   esac
 }
