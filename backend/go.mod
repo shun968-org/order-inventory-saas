@@ -3,6 +3,7 @@ module example.com/order-inventory-saas
 go 1.27
 
 require (
+	github.com/go-pdf/fpdf v0.9.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.14.1
 )

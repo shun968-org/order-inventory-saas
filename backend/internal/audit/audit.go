@@ -33,6 +33,9 @@ const (
 	ActionShipmentCreated       = "shipment.created"
 	ActionShipmentUpdated       = "shipment.updated"
 	ActionShipmentShipped       = "shipment.shipped"
+	ActionClosingExecuted       = "closing.executed"
+	ActionInvoiceIssued         = "invoice.issued"
+	ActionInvoicePDFGenerated   = "invoice.pdf_generated"
 )
 
 // 監査ログの対象の種類。
@@ -45,6 +48,8 @@ const (
 	EntityStock      = "stock"
 	EntitySalesOrder = "sales_order"
 	EntityShipment   = "shipment"
+	EntityClosing    = "closing"
+	EntityInvoice    = "invoice"
 )
 
 // Entry は監査ログの 1 件。
@@ -64,9 +69,12 @@ type Entry struct {
 // Filter は監査ログの一覧の絞り込み。
 // Limit が 0 なら 20、Cursor が空なら先頭から返す。
 // Cursor は直前のページの最後の要素の ID。
+// From / To はゼロ値なら指定なしで、CreatedAt >= From かつ CreatedAt < To で絞る。
 type Filter struct {
 	EntityType string
 	EntityID   string
+	From       time.Time
+	To         time.Time
 	Limit      int
 	Cursor     string
 }
@@ -164,6 +172,12 @@ func (m *MemoryStore) List(_ context.Context, tenantID string, f Filter) ([]Entr
 			continue
 		}
 		if f.EntityID != "" && e.EntityID != f.EntityID {
+			continue
+		}
+		if !f.From.IsZero() && e.CreatedAt.Before(f.From) {
+			continue
+		}
+		if !f.To.IsZero() && !e.CreatedAt.Before(f.To) {
 			continue
 		}
 		filtered = append(filtered, e)

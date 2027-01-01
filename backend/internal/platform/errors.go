@@ -20,6 +20,9 @@ var (
 	ErrInvalidTransition = errors.New("その状態からは操作できない")
 	// ErrInsufficientAllocation は、引当済の数量を超える出荷を表す。
 	ErrInsufficientAllocation = errors.New("引当済の数量を超える出荷")
+	// ErrCreditLimitExceeded は、与信限度額を超える受注の確認を表す。
+	// 詳細は各パッケージのエラー型(limit / current / requested)が持つ。
+	ErrCreditLimitExceeded = errors.New("与信限度額を超える")
 	// ErrInvalidCursor は、一覧のカーソルが存在しない ID を指していることを表す。
 	ErrInvalidCursor = errors.New("カーソルが正しくない")
 )
